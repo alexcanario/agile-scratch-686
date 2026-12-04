@@ -55,6 +55,7 @@ const RELEASES_VAR = 'AGILE_RELEASES_TOKEN';
 // #264 BR3: the same for VSCE_PAT (the VS Code Marketplace token): `npm ci` runs install scripts, so only the upload child of an extension's release gets it.
 const EXT = require('./publish-extension.js');
 const VS = require('./publish-vs-extension.js');     // #352: the same for a Visual Studio extension, whose upload takes no token from here (the tool's saved login)
+const PLAY = require('./publish-play.js');         // #697: the internal testing track of Google Play, on every merge of an Android app
 const OVSX = require('./publish-ovsx.js');         // #353: the same for OVSX_PAT (the Open VSX token): each upload child gets its own token and none gets the other's
 const withoutSecrets = env => { const out = { ...env }; for (const k of Object.keys(out)) if (/^ANDROID_SIGNING_/i.test(k) || k === RELEASES_VAR || k === EXT.TOKEN_VAR || k === OVSX.TOKEN_VAR) delete out[k]; return out; };
 const run = (cmd, argv, cwd = project, env = withoutSecrets(process.env), shell = false) => {
@@ -618,6 +619,9 @@ function pluginVersion(stop, base) {
 // `signing: 'plan' | 'deploy'` where vpk packs (plan, package, beta): the code-signing checks of #61 run only there, so a deploy or a release never needs the variable.
 // #499 BR4, BR6: where the stable branch is on origin and what the release would do to it: a fast-forward to the tag's commit (HEAD before the tag exists), nothing, or a stop.
 const shortSha = x => String(x || '').slice(0, 8);
+// #708 BR12: with the marker of the release pull request, only its merge moves the stable branch; a marker that cannot be read moves nothing either.
+const releasePullMarker = () => pipelineScript.productionMarker(path.join(project, '.github', 'scripts'));
+const byReleasePull = branch => `${branch} moves by the release PR`;
 const remoteSha = branch => (git('ls-remote', 'origin', `refs/heads/${branch}`).stdout.split(/\s+/)[0] || '');
 function stableLine(branch, tag, resume) {
   const old = remoteSha(branch), to = git('rev-parse', resume ? `${tag}^{commit}` : 'HEAD').stdout;
@@ -742,7 +746,9 @@ function plan({ allowNotes = false, deploy = false, resume = false, git: gitChec
   if (branchProblem) { stop.push(branchProblem); return report(); }
   const stableName = mainBranchInfo().stable;   // #499 BR2: absent, no stable branch step
   if (stableName && mainBranchInfo().stableConflict) { stop.push(`CLAUDE.md names \`${stableName}\` in both the Main branch line and the Stable branch line: the stable branch is not the main branch, keep one of them`); return report(); }
+  const byPull = !!releasePullMarker();
   if (stableName) base.stable = stableName;
+  if (stableName && byPull) base.stableByPull = true;
   if (!gitChecks) return report();
   if (projects.some(p => p.target === 'android')) base.storeFile = `docs/releases/${tag}-store.md`;
   const current = git('branch', '--show-current').stdout;
@@ -758,12 +764,12 @@ function plan({ allowNotes = false, deploy = false, resume = false, git: gitChec
       const counts = git('rev-list', '--left-right', '--count', `HEAD...origin/${branch}`);
       if (counts.code !== 0) stop.push(`origin/${branch} does not exist: push the main branch first`);
       else if (counts.stdout.replace(/\s+/g, ' ') !== '0 0') stop.push(`${branch} is not level with origin/${branch} (ahead/behind ${counts.stdout.replace(/\s+/g, '/')}): push or pull first`);
-      if (git('ls-remote', '--tags', 'origin', tag).stdout) { if (deploy) base.tagOnOrigin = true; else if (resume && stableName) base.resume = true; else stop.push(`the tag ${tag} already exists on origin: nothing to release`); }
+      if (git('ls-remote', '--tags', 'origin', tag).stdout) { if (deploy) base.tagOnOrigin = true; else if (resume && stableName && !byPull) base.resume = true; else stop.push(`the tag ${tag} already exists on origin: nothing to release`); }
     }
     base.remote = remote.stdout;
   }
   if (git('rev-parse', '-q', '--verify', `refs/tags/${tag}`).code === 0) { if (deploy) base.tagExists = true; else if (resume && stableName && base.resume) { /* #499 BR5: the advance of the stable branch is all that is left */ } else stop.push(`the tag ${tag} already exists: nothing to release`); }
-  if (stableName && remote.code === 0 && !stop.length) base.stableLine = stableLine(stableName, tag, base.resume);
+  if (stableName && remote.code === 0 && !stop.length) base.stableLine = byPull ? byReleasePull(stableName) : stableLine(stableName, tag, base.resume);
   if (!isPlugin && !isExt && !isCargo && git('check-ignore', '-q', `artifacts/publish/${tag}/x`).code !== 0) warnings.push('artifacts/ is not in .gitignore: the package would show as untracked changes (add `artifacts/`; this script never edits it)');
 
   const described = git('describe', '--tags', '--abbrev=0', '--match', 'v*');
@@ -840,7 +846,39 @@ function storeChecklist(p, head, aab) {
   if (template === null) return null;
   const values = { version: p.version, aab, applicationId: head.applicationId, androidTfm: head.tfm, iosTfm: head.iosTfm || 'net10.0-ios',
     displayVersion: head.displayVersion || p.version, applicationVersion: head.applicationVersion || '1', app: head.name.replace(/\.Mobile$/, '') };
-  return template.replace(/\{\{(\w+)\}\}/g, (m, k) => (k in values ? values[k] : m));
+  const text = template.replace(/\{\{(\w+)\}\}/g, (m, k) => (k in values ? values[k] : m));
+  // #697 BR8: with the internal testing on, the merge already sent this versionCode: Play refuses it a second time, so the line says to promote it.
+  if (PLAY.lineProblem(PLAY.internalTestingLine(read(path.join(project, 'docs', 'infra.md')))) !== null) return text;
+  return text.replace(/^- Play Console: Testing > Internal testing > Create new release > upload the `\.aab`[^\n]*$/m, () => `- Play Console: versionCode ${values.applicationVersion} is already in Internal testing, sent by \`.github/workflows/prerelease.yml\` at its merge: do not upload the \`.aab\` again (Play refuses a versionCode it has seen). Open Testing > Internal testing, check that release is there, add the release notes from \`docs/releases/v${p.version}.md\`.`);
+}
+
+// #697: `beta --ci` of a Mobile head, the run of prerelease.yml. BR1 the line, BR3b the key read once, BR4 the versionCode Play holds, BR5-BR7 the send.
+// The key is out of process.env before any child starts; the bundle is packed only when Play does not hold its versionCode yet.
+async function playBeta(done, stopped, skip) {
+  const problem = PLAY.lineProblem(PLAY.internalTestingLine(read(path.join(project, 'docs', 'infra.md'))));
+  if (problem) { delete process.env[PLAY.SECRET]; return skip(`${problem}: no internal testing`); }
+  const k = PLAY.readKey(process.env);
+  if (k.stop) return stopped(k.stop);
+  const p = plan({ git: false });
+  if (!p.ok) return done({ ...p, mode: 'beta' });
+  const head = p.projects.find(x => x.target === 'android');
+  if (!head) return stopped(`no Android head to send to internal testing: ${(p.leftOut || []).join('; ') || 'no Mobile head with an -android target framework'}; nothing was sent`);
+  const versionCode = Number(head.applicationVersion);
+  if (!Number.isInteger(versionCode) || versionCode < 1) return stopped(`${head.name}: <ApplicationVersion> is "${head.applicationVersion}", not a whole number: Play reads it as the versionCode; nothing was sent`);
+  const sha = (git('rev-parse', '--short=7', 'HEAD').stdout || '').trim(), subject = (git('log', '-1', '--format=%s').stdout || '').trim();
+  const pack = async () => {
+    root = path.join(project, 'artifacts', 'internal', String(versionCode));
+    fs.rmSync(root, { recursive: true, force: true });
+    const r = packAndroid(head);
+    if (r.stop) return r;
+    const file = path.join(project, r.packages[0].aab);
+    return { file, bytes: fs.readFileSync(file) };
+  };
+  const sent = await PLAY.send({ key: k.key, pkg: head.applicationId, versionCode, version: p.version, sha, subject, pack });
+  const base = { mode: 'beta', target: 'play', packageName: head.applicationId, versionCode, track: sent.track, warnings: [...(p.warnings || []), ...(sent.warnings || [])] };
+  if (!sent.ok) return done({ ...base, ok: false, stop: [sent.stop] });
+  if (sent.already) return done({ ...base, ok: true, alreadyPublished: true, line: sent.line });
+  return done({ ...base, ok: true, status: sent.status, line: `versionCode ${versionCode} of ${head.applicationId} sent to the ${sent.track} track (${sent.status})` });
 }
 
 // A NuGet package (#44 BR3, BR5): the site's version goes in as a property, so Shared's ProjectReference to Contracts becomes a
@@ -1079,6 +1117,14 @@ const secretVariable = (name, command) => (isRecipe(command) && !/^Parameters__/
 // The VPS deploy in GitHub Actions: the workflow reads names from the GitHub environment of the row (`secrets.X`, `vars.X`); this lists, by NAME only, which are missing and
 // which the environment holds that the workflow never reads (an old Azure variable). A value is never requested: `gh ... list --json name` returns names.
 const VPS_WORKFLOW = '.github/workflows/deploy-vps.yml';
+// #687 BR11: .github/workflows/production.yml and the environment its deploy job names ('production' when an edited file names none), or null. With the file this
+// machine never deploys that environment: the workflow does, after the tester's approval.
+const PRODUCTION_WORKFLOW = '.github/workflows/production.yml';
+function productionWorkflow() {
+  const yml = read(path.join(project, PRODUCTION_WORKFLOW));
+  return yml === null ? null : { environment: (/^\s*AGILE_ENVIRONMENT:\s*['"]?([\w.-]+)['"]?\s*$/m.exec(yml) || [])[1] || 'production' };
+}
+const productionOf = environment => { const p = environment ? productionWorkflow() : null; return p && p.environment.toLowerCase() === environment.toLowerCase() ? p : null; };
 function workflowNames(yml) {
   const found = { secret: new Set(), variable: new Set() };
   // #688: AGILE_BOARD_TOKEN of the board step is a repository secret, never one of the environment.
@@ -1157,6 +1203,12 @@ async function deployPlan(environment, wantedTag, withSpend = false, viaPipeline
     const same = pipelineTarget.toLowerCase() === environment.toLowerCase();
     result.pipeline = { target: pipelineTarget, startsOnRelease: true, duplicate: same,
       line: `the pipeline (.github/workflows/deploy.yml) also deploys ${tag} to ${pipelineTarget} when the release pushes the tag${same ? ': the two run the same command on the same environment at the same time and are not serialized (the concurrency group of the pipeline queues only its own runs)' : ''}` };
+  }
+  // #687 BR11: the command, its secrets and its cloud login are the workflow's; nothing of them is asked of this machine.
+  if (declared && productionOf(environment)) {
+    result.ok = true; delete result.pipeline;
+    result.production = { workflow: PRODUCTION_WORKFLOW, dispatch: `gh workflow run production.yml -f tag=${tag}`, line: `${environment} is deployed by ${PRODUCTION_WORKFLOW}: the command starts it for ${tag} and ${releasePullMarker() ? 'the run opens the release pull request, which a person approves and merges in the browser (a tag already approved is deployed at once: a rollback)' : 'the run waits for the approval of a required reviewer in the browser'}; this machine runs no Deploy command` };
+    return result;
   }
   // #472 BR2: an aspire line on a vps row stops at its row, with no aspire asked.
   const onVps = (pipelineScript.cloudFor(text, environment).row || {}).cloud === 'vps';
@@ -1396,6 +1448,41 @@ async function pipelineDeploy(environment, wantedTag, planOnly, done) {
   return done({ ...d, ok: true, via: 'github-actions', run: runInfo, recorded: true, commit: rec.commit, previous: d.deployed, seconds });
 }
 
+// #687 BR11: starts production.yml for the tag and reports the run that waits for the approval. A run of that tag that has not ended (the release starts one) is
+// reported, never doubled. Nothing is recorded in docs/infra.md: nothing is deployed when this ends.
+async function productionDeploy(environment, wantedTag, planOnly, done) {
+  const d = await deployPlan(environment, wantedTag);
+  if (planOnly || !d.ok || !d.production) return done(d.production || !d.ok ? d : { ...d, ok: false, stop: [`${environment} declares no deploy command: ${d.howToDeclare}`] });
+  if (d.needsRelease) return done({ ...d, ok: false, stop: [`the tag ${d.tag} does not exist yet: release first (plan, package, release), then deploy`] });
+  const list = () => { const r = gh(['run', 'list', '--workflow', 'production.yml', '--limit', '30', '--json', 'databaseId,displayTitle,status,url,createdAt']); try { return r.code === 0 ? JSON.parse(r.stdout || '[]') : null; } catch { return null; } };
+  const newest = runs => runs.sort((a, b) => b.databaseId - a.databaseId)[0] || null;
+  const before = list();
+  // Without the list a run that already waits would be doubled.
+  if (!before) return done({ ...d, ok: false, stop: ['gh could not list the runs of production.yml: log in (gh auth status), push the workflow to the main branch, and run the command again; nothing was started'] });
+  const seen = new Set(before.map(x => x.databaseId));
+  let found = newest(before.filter(x => x.displayTitle === `Production ${d.tag}` && x.status !== 'completed'));
+  const dispatched = !found;
+  if (dispatched) {
+    const started = Date.now(), r = gh(['workflow', 'run', 'production.yml', '-f', `tag=${d.tag}`]);
+    if (r.code !== 0) return done({ ...d, ok: false, stop: [`${d.production.dispatch} failed: ${r.out.split('\n')[0] || 'no output'}; nothing was deployed`] });
+    for (let i = 0; i < 20 && !found; i++) {
+      if (i) await sleep(Number(process.env.AGILE_CI_POLL_MS) || 3000);
+      // A title of another tag is another run; a run just created may have no title yet.
+      found = newest((list() || []).filter(x => !seen.has(x.databaseId) && Date.parse(x.createdAt) >= started - 60000 && (!x.displayTitle || x.displayTitle === `Production ${d.tag}` || x.displayTitle === 'Production')));
+    }
+  }
+  const url = found ? found.url : null;
+  // A run found (not started here) waits only when GitHub says `waiting`: else it still checks the package, or deploys after an approval.
+  // #708: with the marker the run opens the release pull request; an approved tag goes out without another approval.
+  const byPull = !!releasePullMarker();
+  const state = byPull && !dispatched ? `a run is already going (${found.status}: it opens the release pull request, or deploys a tag already approved)`
+    : byPull ? 'the run opens the release pull request, waiting for approval (a tag already approved is deployed at once)'
+    : dispatched || found.status === 'waiting' ? 'waiting for approval'
+    : found.status === 'pending' ? `the run is behind another one of ${environment} that a reviewer approves or rejects first (pending)` : `a run is already going (${found.status}: it checks the package, or deploys after an approval)`;
+  return done({ ...d, ok: true, via: 'github-actions', dispatched, run: found ? { id: found.databaseId, url } : null, recorded: false,
+    line: `${d.tag} to ${environment}: ${state}${url ? ` at ${url}` : ' (the run did not appear yet: open Actions > Production)'}; the run stops by itself when the package, the staging deploy or the ${byPull ? 'rules of the stable branch or of the environment are' : 'reviewer is'} missing` });
+}
+
 async function deployMain(args) {
   const flags = args.filter(a => a.startsWith('--')), [environment, wantedTag] = args.filter(a => !a.startsWith('--'));
   const done = payload => { console.log(JSON.stringify(payload, null, 2)); return payload.ok ? 0 : 1; };
@@ -1405,6 +1492,7 @@ async function deployMain(args) {
   if (flags.includes('--list')) return done(listEnvironments());
   if (!environment) { console.error('usage: node publish.js deploy <environment> [v<x.y.z>] [--plan] [--pipeline] | --list [--project <dir>]'); return 2; }
   if (wantedTag && !/^v\d+\.\d+\.\d+\S*$/.test(wantedTag)) return done({ ok: false, mode: 'deploy', environment, stop: [`"${wantedTag}" is not a tag like v0.3.0`] });
+  if (productionOf(environment)) return productionDeploy(environment, wantedTag, flags.includes('--plan'), done);   // --pipeline too: one way to production
   if (flags.includes('--pipeline')) return pipelineDeploy(environment, wantedTag, flags.includes('--plan'), done);
   const d = await deployPlan(environment, wantedTag, flags.includes('--plan'));   // #99 BR6: only a plan reads the spend, never the deploy itself
   if (flags.includes('--plan') || !d.ok) return done(d);
@@ -1506,7 +1594,10 @@ async function deployLocked(d, wt, registered, environment, done) {
     recorded: false, rollback: rollbackLine(environment, d.deployed), note: 'nothing was recorded and nothing was rolled back', ...extra });
   if (ran.timedOut) return failure(`the deploy command ran longer than ${limit} s (AGILE_DEPLOY_TIMEOUT) and was stopped: ${environment} may be half deployed, check it before running again`, {}, ran.left ? ['a process the command started may still be running'] : []);
   const code = ran.error ? 127 : ran.status === null ? 1 : ran.status;
-  if (code !== 0) return failure(`the deploy command exited ${code}${ran.error ? ` (${ran.error.code || ran.error.message})` : ''}`);
+  if (code !== 0) {
+    const hint = aca76 ? pipelineScript.skuHint(output, d.cloud.row) : null;   // #707: a SKU Azure refused gets its next step
+    return failure(`the deploy command exited ${code}${ran.error ? ` (${ran.error.code || ran.error.message})` : ''}`, {}, hint ? [hint] : []);
+  }
 
   // #76 BR5, BR6: after a command that exited 0 the certificate is issued and bound; a pending one is no failure, a refused one fails the run and the deploy is never undone.
   let domainAfter = { lines: [], bound: false };
@@ -1582,7 +1673,7 @@ function rebuild() {
 // and never touches the merge: the ship quotes it with the rerun, `/agile:publish --beta`. No tag, no GitHub Release, no notes, no deploy (BR8).
 const KEEP_BETAS = 5;                                        // BR5: per beta channel, on the beta upload only
 function betaMain(flags) {
-  const done = payload => { console.log(JSON.stringify(payload, null, 2)); return payload.ok ? 0 : 1; };
+  const done = payload => { console.log(hideToken(JSON.stringify(payload, null, 2))); return payload.ok ? 0 : 1; };   // #697: a failed pack of the Play route quotes dotnet lines that can echo a password
   const out = { ok: true, mode: 'beta' };
   const stopped = (why, extra = {}) => done({ ...out, ok: false, stop: [why], ...extra });
   const unknown = flags.filter(f => f !== '--plan' && f !== '--ci');
@@ -1590,6 +1681,8 @@ function betaMain(flags) {
   const ci = flags.includes('--ci');                         // #686: the run of .github/workflows/prerelease.yml
   const skip = why => done({ ...out, skipped: why });
   const profile = profileName();
+  // #697: on the runner, a Mobile head goes to the internal testing track of Google Play (the owner's machine keeps the skip below).
+  if (ci && (withMobileHead(profile) || complementName(profile) === 'mobile-client')) return playBeta(done, stopped, skip);
   if (profile !== 'desktop') return skip(`the beta channel is for a desktop app; this project's profile is ${profile || 'not named in CLAUDE.md'}`);
   const line = betaLine();
   if (line !== 'every merge') return skip(line === null ? 'docs/infra.md has no `- Beta channel:` line under `## Desktop updates`: no beta (`- Beta channel: every merge` turns it on)' : `the Beta channel of docs/infra.md is "${line}": no beta`);
@@ -1655,6 +1748,60 @@ function betaMain(flags) {
 // publishes nothing. BR6: the 5 newest pre-releases tagged beta/* stay. BR8: a failure deletes the pre-release and its tag, and the run is red.
 const SHARE_ON_RUNNER = 'the share beta runs at /agile:ship (#59)';
 const PRE_RERUN = 'Actions > Pre-release > Re-run (the run of this merge)';
+// #698: `vpk upload github --merge` (1.2.161) reads GitHub's release list once (`_GitRelease.cs:163`); a release made a second earlier can be missing from it
+// (1 in 6, measured 2026-11-25), and vpk then makes its own draft, attaches the feed there and exits 0. uploadFeed waits until the list shows the tag (BR1: every
+// 1 s, at most 30 s; AGILE_FEED_WAIT_MS is the check's knob), uploads, reads the release back (BR2: one release of the tag, published, holding the feed index),
+// deletes a vpk draft by id and uploads once more (BR3), and answers a stop otherwise (BR4). `api` runs `gh` with the routing of the release (BR5). The answer is
+// { ok: true, repaired }, { ok: false, stop, cmd, drafts } or { upload } when vpk itself failed (the caller keeps its own report of that).
+const feedWaitMs = () => { const n = Number(process.env.AGILE_FEED_WAIT_MS); return process.env.AGILE_FEED_WAIT_MS && Number.isFinite(n) && n >= 0 ? n : 30000; };
+function releasesOfTag(api, slug, tag) {
+  const r = api(['api', `repos/${slug}/releases?per_page=100`]);
+  let list = null; try { list = JSON.parse(r.stdout); } catch { /* not read */ }
+  if (r.code !== 0 || !Array.isArray(list)) return null;
+  return list.filter(x => x && x.tag_name === tag).map(x => ({ id: x.id, draft: !!x.draft, assets: (x.assets || []).map(a => a.name) }));
+}
+function waitForTag(api, slug, tag) {
+  const total = feedWaitMs(), pause = Math.min(1000, Math.max(1, Math.floor(total / 30))), until = Date.now() + total;
+  for (;;) {
+    const rels = releasesOfTag(api, slug, tag);
+    if (rels && rels.some(x => !x.draft)) return true;
+    if (Date.now() >= until) return false;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, pause);
+  }
+}
+function readBack(api, slug, tag, feed) {
+  const rels = releasesOfTag(api, slug, tag);
+  if (!rels) return { ok: false, unread: true, drafts: [], published: [] };
+  const drafts = rels.filter(x => x.draft), published = rels.filter(x => !x.draft);
+  return { ok: !drafts.length && published.length === 1 && published[0].assets.includes(feed), drafts, published };
+}
+function uploadFeed({ api, slug, tag, feed, upload }) {
+  const del = id => `gh api -X DELETE repos/${slug}/releases/${id}`;
+  let repaired = false;
+  for (let attempt = 1; ; attempt++) {
+    if (!waitForTag(api, slug, tag)) return { ok: false, stop: `the GitHub Release ${tag} did not show in the release list of ${slug} after ${Math.round(feedWaitMs() / 1000)} s: the feed was not uploaded`, cmd: [], drafts: [] };
+    const up = upload();
+    if (up.code !== 0) return { ok: false, upload: up };
+    const back = readBack(api, slug, tag, feed); // #698 BR2 read back
+    if (back.ok) return { ok: true, repaired };
+    if (back.unread) return { ok: false, stop: `the release list of ${slug} could not be read after the upload: whether the GitHub Release ${tag} holds ${feed} is not known`, cmd: [], drafts: [] };
+    const ids = back.drafts.map(d => d.id);
+    if (ids.length && attempt === 1) {
+      for (const id of ids) {
+        const d = api(['api', '-X', 'DELETE', `repos/${slug}/releases/${id}`]);
+        if (d.code !== 0) return { ok: false, stop: `vpk made the draft release ${id} beside the GitHub Release ${tag} of ${slug}, and it could not be deleted: ${d.out.split('\n').filter(Boolean)[0] || 'no answer'}`, cmd: [del(id)], drafts: ids };
+      }
+      repaired = true;
+      continue;
+    }
+    const what = [];
+    if (ids.length) what.push(`vpk made the draft release ${ids.join(', ')} with the tag ${tag} again`);
+    if (back.published.length !== 1) what.push(`${back.published.length} published releases carry the tag ${tag}`);
+    else if (!back.published[0].assets.includes(feed)) what.push(`the GitHub Release ${tag} holds no ${feed}`);
+    return { ok: false, stop: `the feed was not attached to ${slug}: ${what.join('; ')}`, cmd: ids.map(del), drafts: ids };
+  }
+}
+
 function prereleaseMain(p, found, flags, done, stopped) {
   const velo = found.kind === 'github';
   const heads = velo ? p.projects.filter(x => x.velopack && windowsOf(x.velopack).length) : p.projects.filter(x => !x.target && !x.velopack);
@@ -1694,7 +1841,8 @@ function prereleaseMain(p, found, flags, done, stopped) {
   if (velo) {
     for (const t of targets) {
       const h = t.head, rt = h.runtimes.find(r => r.rid === t.rid), outDir = path.join(root, h.name, t.rid);
-      const published = dotnet(['publish', path.join(project, h.csproj), '-c', 'Release', '-o', outDir, ...rt.args, `-p:Version=${version}`, '-nologo']);
+      // #709 BR8: the files carry the final version (a promoted beta is the same files); only the package and the release say -beta.
+      const published = dotnet(['publish', path.join(project, h.csproj), '-c', 'Release', '-o', outDir, ...rt.args, `-p:Version=${p.version}`, '-nologo']);
       if (published.code !== 0) return fail(`dotnet publish failed for ${h.name} (${t.rid}): ${published.out.split('\n').filter(l => /error/i.test(l)).slice(0, 5).join(' | ') || published.out.split('\n').slice(-5).join(' | ')}`);
       fs.rmSync(path.join(outDir, 'appsettings.Development.json'), { force: true });
       fs.rmSync(path.join(outDir, `${h.name}.xml`), { force: true });
@@ -1706,7 +1854,7 @@ function prereleaseMain(p, found, flags, done, stopped) {
     }
   } else {
     for (const h of heads) {
-      const r = pack(h, { version });
+      const r = pack(h, { version: p.version });   // #709 BR8
       if (r.stop) return fail(r.stop, r.tail);
       for (const x of r.packages) if (x.zip) files.push(path.join(project, x.zip));
     }
@@ -1720,9 +1868,14 @@ function prereleaseMain(p, found, flags, done, stopped) {
   for (const x of packed) {
     const token = releasesToken && slug.toLowerCase() !== originSlug ? releasesToken : gh(['auth', 'token']).stdout;
     if (!token) return fail(`gh holds no token: the feed of ${x.rid} was not attached to ${slug}`, null, true);
-    const up = dotnet(['vpk', 'upload', 'github', '--repoUrl', found.source, '--token', token, '--merge', '--pre', '--tag', tag, ...channelArgs(x.channel), '-o', path.join(project, x.v.dir)]);
-    if (up.code !== 0) return fail(`vpk upload of ${version} (${x.channel}) to ${slug} failed`, up.out.split(token).join('***').split('\n').filter(Boolean).slice(-5), true);
-    sent.push({ name: x.head.name, rid: x.rid, channel: x.channel, delta: x.v.delta, note: x.v.note, setup: x.v.setup, ...(x.v.signed ? { signed: x.v.signed } : {}) });
+    // #698: the wait, the read back and the repair of uploadFeed; a stop deletes vpk's draft with the pre-release and its tag (BR4).
+    const fed = uploadFeed({ api: ghIn, slug, tag, feed: feedName(x.channel), upload: () => dotnet(['vpk', 'upload', 'github', '--repoUrl', found.source, '--token', token, '--merge', '--pre', '--tag', tag, ...channelArgs(x.channel), '-o', path.join(project, x.v.dir)]) });
+    if (fed.upload) return fail(`vpk upload of ${version} (${x.channel}) to ${slug} failed`, fed.upload.out.split(token).join('***').split('\n').filter(Boolean).slice(-5), true);
+    if (!fed.ok) {
+      for (const id of fed.drafts) ghIn(['api', '-X', 'DELETE', `repos/${slug}/releases/${id}`]);
+      return fail(`${fed.stop} (${x.channel})`, null, true);
+    }
+    sent.push({ name: x.head.name, rid: x.rid, channel: x.channel, delta: x.v.delta, note: x.v.note, setup: x.v.setup, ...(x.v.signed ? { signed: x.v.signed } : {}), ...(fed.repaired ? { repaired: 'vpk had made a draft: deleted, uploaded again' } : {}) });
   }
   // BR6: the 5 newest pre-releases tagged beta/* stay; a stable release is never read for deletion.
   const deleted = [], kept = [];
@@ -1876,7 +2029,8 @@ function releaseStep(p, { ci = false } = {}) {
   // The last two steps are independent: one failing never skips the other, and each names its own command to rerun.
   const failures = [], leftOut = [];
   // #499 BR4: the stable branch moves after the tag push and before the Release; a stop here is a failure like the others (the tag and the Release stay).
-  if (p.stable) { const a = advanceStable(p.stable, p.tag); if (a.stop) failures.push({ stop: a.stop, cmd: a.cmd }); else steps.push(a.step); }
+  if (p.stableByPull) steps.push(byReleasePull(p.stable));
+  else if (p.stable) { const a = advanceStable(p.stable, p.tag); if (a.stop) failures.push({ stop: a.stop, cmd: a.cmd }); else steps.push(a.step); }
   // #62 BR5: with a GitHub source the release is made in that repository (this one when it is origin's, else --repo), carries the notes only, and
   // vpk attaches every Velopack file below; the code repository keeps its tag. Without one, the release is origin's, as before.
   const githubEntries = veloEntries.filter(e => e.kind === 'github'), target = githubEntries.length ? githubEntries[0].repository : null;
@@ -1976,14 +2130,17 @@ function releaseStep(p, { ci = false } = {}) {
       if (!released) { failures.push({ stop: `the feed of ${e.rid} was not attached: the GitHub Release ${p.tag} does not exist`, cmd: rerunUpload }); continue; }
       const token = releasesToken && slug.toLowerCase() !== originSlug ? releasesToken : gh(['auth', 'token']).stdout;
       if (!token) { failures.push({ stop: `gh holds no token (gh auth login): the feed of ${e.rid} was not attached to ${slug}`, cmd: rerunUpload }); continue; }
-      r = dotnet(['vpk', 'upload', 'github', '--repoUrl', e.source, '--token', token, '--merge', '--tag', p.tag, ...channelArgs(e.channel), '-o', e.dir]);
-      if (r.code !== 0) {
+      // #698: uploadFeed waits for the tag in GitHub's list, reads the release back and repairs a vpk draft; the "attached" line comes only after that.
+      const fed = uploadFeed({ api: argv => ghIn(slug, argv), slug, tag: p.tag, feed: feedName(e.channel), upload: () => dotnet(['vpk', 'upload', 'github', '--repoUrl', e.source, '--token', token, '--merge', '--tag', p.tag, ...channelArgs(e.channel), '-o', e.dir]) });
+      if (fed.upload) {
+        r = fed.upload;
         const text = r.out.split(token).join('***');
         const view = ghIn(slug, ['release', 'view', p.tag, '--repo', slug, '--json', 'assets']);
         let names = []; try { names = (JSON.parse(view.stdout).assets || []).map(a => a.name); } catch { /* none listed */ }
         const del = names.map(n => `gh release delete-asset ${p.tag} ${n} --repo ${slug} --yes`);
         failures.push({ stop: `vpk upload to ${slug} failed (${e.rid}): ${text.split('\n').filter(Boolean).slice(-2).join(' | ')}; the release ${p.tag} stays with ${names.length ? names.join(', ') : 'the files already attached'}, and the installed apps see no update until ${feedName(e.channel)} is attached (vpk uploads it last)`, cmd: [...del, rerunUpload] });
-      } else steps.push(`feed of ${e.rid} attached to the GitHub Release ${p.tag} of ${slug}: installed apps see it up to 60 s after the upload (GitHub's API cache)`);
+      } else if (!fed.ok) failures.push({ stop: `${fed.stop} (${e.rid})`, cmd: [...fed.cmd, rerunUpload] });
+      else steps.push(`feed of ${e.rid} attached to the GitHub Release ${p.tag} of ${slug}: installed apps see it up to 60 s after the upload (GitHub's API cache)${fed.repaired ? ' (vpk had made a draft: deleted, uploaded again)' : ''}`);
     } else {
       copy.push({ rid: e.rid, url: e.source, folder: rel, files: fs.readdirSync(e.dir).filter(f => /(-full|-delta)\.nupkg$|^releases\..+\.json$|^assets\..+\.json$/i.test(f)) });
       steps.push(`feed of ${e.rid} not sent (an https source has no upload): copy the files listed under "copy" to ${e.source}`);
@@ -2193,22 +2350,30 @@ function ciRun() {
   return finish(released, released.tag);
 }
 
-// The second job (BR7): Deploy is dispatched for the tag the first one made, to the pipeline's target. Needs `actions: write` and nothing else.
+// The second job (BR7): Deploy is dispatched for the tag the first one made, to the pipeline's target, then production.yml when the project has it (#687 BR1:
+// the run waits there for the approval). Needs `actions: write` and nothing else.
 function ciDeploy() {
   const tag = process.env.AGILE_TAG || '', environment = process.env.AGILE_ENVIRONMENT || '';
   const skip = why => { appendRunner('GITHUB_STEP_SUMMARY', `## Deploy\n\n- Not dispatched: ${why}\n`); return printReport({ ok: true, mode, deployed: false, line: `deploy skipped: ${why}` }); };
   if (String(process.env.AGILE_DEPLOY).toLowerCase() === 'false') return skip('the run was started with deploy=false');
-  if (!fs.existsSync(path.join(project, DEPLOY_WORKFLOW))) return skip(`this project has no ${DEPLOY_WORKFLOW}`);
-  if (!environment) return skip('the pipeline has no target environment (no non-local environment declares a deploy command)');
+  const production = productionWorkflow();
+  const none = !fs.existsSync(path.join(project, DEPLOY_WORKFLOW)) ? `this project has no ${DEPLOY_WORKFLOW}` : !environment ? 'the pipeline has no target environment (no non-local environment declares a deploy command)'
+    // Review #687, S5: a release.yml written when production was the only target: deploy.yml would ask for a second approval, for a package built again.
+    : productionOf(environment) ? `${PRODUCTION_WORKFLOW} deploys ${environment}` : null;
+  if (none && !production) return skip(none);
   if (!tag) return printReport({ ok: false, mode, stop: ['no tag came from the release job: nothing to deploy'] });
-  const cmd = `gh workflow run deploy.yml -f environment=${environment} -f tag=${tag}`;
-  const r = gh(['workflow', 'run', 'deploy.yml', '-f', `environment=${environment}`, '-f', `tag=${tag}`]);
-  if (r.code !== 0) {
-    appendRunner('GITHUB_STEP_SUMMARY', `## Deploy\n\n- Dispatch failed: ${r.out.split('\n')[0]}\n- Rerun: \`${cmd}\`\n`);
-    return printReport({ ok: false, mode, stop: [`the release stands, but dispatching Deploy failed: ${r.out.split('\n')[0]}; run ${cmd}`], rerun: [cmd] });
+  const sends = [...(none ? [] : [{ what: 'Deploy', argv: ['deploy.yml', '-f', `environment=${environment}`, '-f', `tag=${tag}`], line: `Deploy of ${tag} to ${environment} dispatched` }]),
+    ...(production ? [{ what: 'Production', argv: ['production.yml', '-f', `tag=${tag}`], line: `Production of ${tag} dispatched: ${releasePullMarker() ? 'it opens the release pull request, which a person approves and merges' : 'it waits for approval'} in the browser` }] : [])];
+  // Each is tried: a staging deploy that cannot be dispatched does not hold production's approval, nor the other way round.
+  for (const s of sends) {
+    const r = gh(['workflow', 'run', ...s.argv]);
+    s.cmd = `gh workflow run ${s.argv.join(' ')}`;
+    if (r.code !== 0) s.failed = r.out.split('\n')[0];
+    appendRunner('GITHUB_STEP_SUMMARY', s.failed === undefined ? `## ${s.what}\n\n- ${s.line}\n` : `## ${s.what}\n\n- Dispatch failed: ${s.failed}\n- Rerun: \`${s.cmd}\`\n`);
   }
-  appendRunner('GITHUB_STEP_SUMMARY', `## Deploy\n\n- Dispatched Deploy of ${tag} to ${environment}\n`);
-  return printReport({ ok: true, mode, deployed: true, line: `Deploy of ${tag} to ${environment} dispatched` });
+  const failed = sends.filter(s => s.failed !== undefined), sent = sends.filter(s => s.failed === undefined).map(s => s.line).join('; ');
+  if (failed.length) return printReport({ ok: false, mode, stop: failed.map(s => `the release stands, but dispatching ${s.what} failed: ${s.failed}; run ${s.cmd}`), rerun: failed.map(s => s.cmd), ...(sent ? { line: sent } : {}) });
+  return printReport({ ok: true, mode, deployed: true, line: sent });
 }
 
 // #259 BR5: the local side never runs the signing checks (no variable here, any OS). It reads release.yml for the environment and the steps of the declared
@@ -2300,11 +2465,15 @@ function ciMain(flags) {
   const target = (/^\s*AGILE_ENVIRONMENT:\s*['"]?([\w.-]+)['"]?\s*$/m.exec(workflow) || [])[1] || null;
   const viaLocal = !!environment && !!target && environment.toLowerCase() === target.toLowerCase();
   // #694 BR4: an empty target (staging.yml deploys the staging on every merge): the release dispatches nothing.
-  const noTarget = !target && /^\s*AGILE_ENVIRONMENT:\s*(?:''|"")?\s*$/m.test(workflow);
-  const deploy = !flags.includes('--no-deploy') && !viaLocal && !noTarget;
+  // A target that production.yml deploys is no target of deploy.yml either (ciDeploy).
+  const noTarget = target ? !!productionOf(target) : /^\s*AGILE_ENVIRONMENT:\s*(?:''|"")?\s*$/m.test(workflow);
+  // #687 BR1: with production.yml the release still has one run to start, so an empty target does not turn the dispatch off.
+  const production = productionWorkflow();
+  const deploy = !flags.includes('--no-deploy') && !viaLocal && (!noTarget || !!production);
   const dispatch = `gh workflow run release.yml --ref ${p.branch} -f deploy=${deploy}`;
-  const line = deploy ? `the pipeline deploys ${p.tag} to ${target || 'its target'} after the release`
-    : viaLocal ? `deploy=false: ${environment} is the pipeline's target and the local deploy follows, so it is not deployed twice` : 'deploy=false: the pipeline releases and deploys nothing';
+  const waits = `production.yml starts for ${p.tag} and waits for the approval of ${production ? production.environment : ''} in the browser`;
+  const line = deploy ? [...(noTarget ? [] : [`the pipeline deploys ${p.tag} to ${target || 'its target'} after the release`]), ...(production ? [waits] : [])].join('; ')
+    : viaLocal ? `deploy=false: ${environment} is the pipeline's target and the local deploy follows, so it is not deployed twice${production ? `; production.yml is not started either: /agile:publish ${production.environment} ${p.tag} starts it` : ''}` : 'deploy=false: the pipeline releases and deploys nothing';
   const ci = { workflow: RELEASE_WORKFLOW, target, deploy, line, dispatch };
   if (flags.includes('--plan')) return printReport({ ...p, ci });
   const steps = [];
@@ -2320,15 +2489,24 @@ function ciMain(flags) {
   let r = gh(['workflow', 'run', 'release.yml', '--ref', p.branch, '-f', `deploy=${deploy}`]);
   if (r.code !== 0) return printReport({ ok: false, mode, tag: p.tag, steps, stop: [`${dispatch} failed: ${r.out.split('\n')[0]}`], note: 'the workflow must exist on the main branch of origin: push it first, or run /agile:publish --local' });
   steps.push(`dispatched Release (${dispatch.replace('gh workflow run ', '')})`);
-  // The dispatch answers nothing: the run is the newest workflow_dispatch run of the workflow that was created after it.
+  // #711: `gh workflow run` prints the URL of the run it created (gh 2.87.0 and later): that run is read by its id, as GitHub's lists lag. With no URL
+  // (an older gh) the run is the newest workflow_dispatch run of the main branch in the plain list, filtered here: gh's --event and --branch lag even more.
   const pause = Number(process.env.AGILE_CI_POLL_MS) || 3000, tries = Number(process.env.AGILE_CI_FIND_TRIES) || 40;
+  const answered = /(\S*\/actions\/runs\/(\d+))/.exec(r.stdout);
+  const find = answered ? () => {
+    const read = gh(['run', 'view', answered[2], '--json', 'url,status']);
+    return read.code === 0 ? { databaseId: Number(answered[2]), url: answered[1] } : null;
+  } : () => {
+    const list = gh(['run', 'list', '--workflow', 'release.yml', '--limit', '30', '--json', 'databaseId,createdAt,url,status,event,headBranch']);
+    let runs = []; try { runs = JSON.parse(list.stdout); } catch { /* none yet */ }
+    return runs.filter(x => x.event === 'workflow_dispatch' && x.headBranch === p.branch && Date.parse(x.createdAt) >= started - 60000).sort((a, b) => b.databaseId - a.databaseId)[0] || null;
+  };
   let found = null;
   for (let i = 0; i < tries && !found; i++) {
     if (i) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, pause);
-    r = gh(['run', 'list', '--workflow', 'release.yml', '--event', 'workflow_dispatch', '--branch', p.branch, '--limit', '5', '--json', 'databaseId,createdAt,url,status']);
-    let runs = []; try { runs = JSON.parse(r.stdout); } catch { /* none yet */ }
-    found = runs.filter(x => Date.parse(x.createdAt) >= started - 60000).sort((a, b) => b.databaseId - a.databaseId)[0] || null;
+    found = find();
   }
+  if (!found && answered) return printReport({ ok: false, mode, tag: p.tag, steps, stop: [`the Release run was dispatched but could not be read: ${answered[1]}`], note: 'the dispatch was accepted: open the run to see how it ends' });
   if (!found) return printReport({ ok: false, mode, tag: p.tag, steps, stop: ['the Release run did not appear in the Actions list of this repository'], note: 'the dispatch was accepted: open Actions to find the run' });
   steps.push(`run ${found.databaseId}: ${found.url}`);
   const watched = gh(['run', 'watch', String(found.databaseId), '--exit-status']);
@@ -2349,16 +2527,27 @@ function ciMain(flags) {
   const rel = gh(['release', 'view', p.tag, '--json', 'url']);
   let url = null; try { url = JSON.parse(rel.stdout).url; } catch { /* no link to quote */ }
   if (failedRun) {
-    const rerun = `gh workflow run deploy.yml -f environment=${target || '<environment>'} -f tag=${p.tag}`;
-    return printReport({ ok: false, mode, version: p.version, tag: p.tag, steps, run, release: url, ci, warnings, ...(feedArtifact ? { feedArtifact } : {}), stop: [`the release of ${p.tag} stands${url ? ` (${url})` : ''}, but the Deploy dispatch failed${log ? `: ${log}` : ''}; run ${rerun}`], rerun: [rerun] });
+    const rerun = [...(noTarget && production ? [] : [`gh workflow run deploy.yml -f environment=${target || '<environment>'} -f tag=${p.tag}`]), ...(production ? [`gh workflow run production.yml -f tag=${p.tag}`] : [])];
+    return printReport({ ok: false, mode, version: p.version, tag: p.tag, steps, run, release: url, ci, warnings, ...(feedArtifact ? { feedArtifact } : {}), stop: [`the release of ${p.tag} stands${url ? ` (${url})` : ''}, but the Deploy dispatch failed${log ? `: ${log}` : ''}; run ${rerun.join(' or, when that one was sent, ')}`], rerun });
   }
   return printReport({ ok: true, mode, version: p.version, tag: p.tag, steps, run, release: url, pulled, ci, warnings, ...(feedArtifact ? { feedArtifact } : {}) });
 }
+
+// #709: the promotion and rollback of stable.yml live in their own module; it gets the helpers of this file.
+const promote = () => require('./publish-promote.js').create({ project, git, gh, dotnet, read, pipelineScript, profileName, updateSource, originSlugOf, mainBranch, mainBranchInfo, plan,
+  applySigning, verifyFolder, signingMode: () => codeSigningLines().mode, packVelopack, writeUpdates, extractApp, uploadFeed,
+  unzip: (archive, dir) => (process.platform === 'win32' ? run(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe'), ['-x', '-f', archive, '-C', dir]) : run('unzip', ['-q', '-o', archive, '-d', dir])), feedName, channelOf, channelArgs, windowsOf, notesOf, advanceStable, appendRunner, printReport, setRoot: dir => { root = dir; } });
 
 async function main() {
   // #222 BR6: first of all, before any other file is read.
   const release = (manifestOf(profileName()) || {}).release;   // #610: the refusals below go by the manifest's release, not by the profile's name
   if (['vscode-extension', 'vs-extension'].includes(release) && EXT.NO_MODES.includes(mode)) { console.log(JSON.stringify({ ok: false, mode, project, stop: [EXT.LOCAL] }, null, 2)); return 1; }   // #264 BR7, #352 BR1
+  // #709: stable.yml's three verbs, and BR10: with stable.yml no other path publishes the stable release.
+  if (mode === 'stable') return promote().start(args.slice(1).filter((a, i, all) => a !== '--project' && all[i - 1] !== '--project'));
+  if (mode === 'stable-resolve') return promote().resolve();
+  if (mode === 'stable-publish') return promote().publish();
+  const refused = promote().refusal(mode);
+  if (refused) { console.log(JSON.stringify({ ok: false, mode, project, stop: [refused] }, null, 2)); return 1; }
   // windows-rust: the release is the tag's own workflow; no CI hand-off, environment, store beta or cloud mode exists for it.
   if (release === 'cargo' && PLUGIN_NONE[mode]) { console.log(JSON.stringify({ ok: false, mode, project, stop: [`a windows-rust app has no ${mode === 'deploy' ? 'environment to deploy to' : mode === 'beta' ? 'store beta' : /^ci/.test(mode) ? 'release hand-off to CI (the tag starts release.yml by itself)' : 'cloud environment'}: it is released by its tag, run /agile:publish --local`] }, null, 2)); return 1; }
   if (PLUGIN_NONE[mode] && release === 'plugin') { console.log(JSON.stringify({ ok: false, mode, project, stop: [PLUGIN_NONE[mode]] }, null, 2)); return 1; }
@@ -2368,7 +2557,7 @@ async function main() {
   if (mode === 'deploy') { const rest = args.slice(1).filter((a, i, all) => a !== '--project' && all[i - 1] !== '--project'); return deployMain(rest); }
   if (mode === 'park' || mode === 'resume' || mode === 'cost' || mode === 'restore-drill') return parkMain(mode, args.slice(1).filter((a, i, all) => a !== '--project' && all[i - 1] !== '--project'));
   if (mode === 'beta') return betaMain(args.slice(1).filter((a, i, all) => a !== '--project' && all[i - 1] !== '--project'));
-  if (!['plan', 'package', 'release', 'rebuild'].includes(mode)) { console.error('usage: node publish.js <plan|package|release|deploy|park|resume|cost|restore-drill|beta> [...] [--project <dir>]'); return 2; }
+  if (!['plan', 'package', 'release', 'rebuild'].includes(mode)) { console.error('usage: node publish.js <plan|package|release|deploy|park|resume|cost|restore-drill|beta|stable|stable-resolve|stable-publish> [...] [--project <dir>]'); return 2; }
   if (mode === 'rebuild') return rebuild();
   const p = plan({ allowNotes: mode === 'release', resume: mode === 'release', signing: mode === 'plan' ? 'plan' : mode === 'package' ? 'deploy' : false });
   const done = payload => { console.log(hideToken(JSON.stringify(payload, null, 2))); return payload.ok ? 0 : 1; };   // #260 BR7: a build tool that echoes a password is hidden here too
@@ -2567,6 +2756,190 @@ function find(run, env = process.env) {
 }
 
 module.exports = { MANIFEST, MARKETPLACE, publishArgv, rerunLine, publisherUrl, leftOutLine, loginLine, errorLine, wantsLogin, notFound, inspect, verifyVsix, find };
+},
+"scripts/publish-play.js": function (module, exports, require, __dirname, __filename) {
+'use strict';
+// #697: the internal testing track of Google Play, on every merge of an Android app. `publish.js beta --ci` (the run of .github/workflows/prerelease.yml,
+// written by `sync.js pipeline prerelease write` from templates/dotnet/workflows/prerelease-mobile.yml) calls `send` here; sync.js and the store checklist
+// read `internalTestingLine`. Node built-ins only (`crypto`, `https`): no npm package, the module travels inside agile-release.js (release-bundle.js).
+// BR3b: the service account key comes from PLAY_SERVICE_ACCOUNT_JSON, read once and dropped from the environment, so no child process gets it; the login is a
+// JWT (JSON Web Token) signed RS256 with that key, traded for a one-hour token with the scope androidpublisher. Neither the key nor the token is printed,
+// written to a file or passed as an argument. BR9: one track (the internal one: `internal`, or `qa` when the edit lists that name) and one package (the head's
+// ApplicationId); the hosts are fixed literals. The seam AGILE_PLAY_FAKE (a script answering one request on stdin) replaces only the transport.
+const crypto = require('crypto');
+const https = require('https');
+const { spawnSync } = require('child_process');
+
+const SECRET = 'PLAY_SERVICE_ACCOUNT_JSON';
+const ENVIRONMENT = 'release-signing';
+const PERMISSION = 'Release apps to testing tracks';
+const TOKEN_URL = 'https://oauth2.googleapis.com/token';
+const API = 'https://androidpublisher.googleapis.com/androidpublisher/v3/applications';
+const UPLOAD_API = 'https://androidpublisher.googleapis.com/upload/androidpublisher/v3/applications';
+const SCOPE = 'https://www.googleapis.com/auth/androidpublisher';
+const INTERNAL = ['internal', 'qa'];                       // the internal testing track: the API page names it qa, the upload actions accept both
+const RERUN = 'rerun it with Actions > Pre-release > Re-run';
+const VALUES = '`every merge` turns it on, `off` keeps it off';
+const NOTES_MAX = 500;
+const TIMEOUT_MS = { call: 60000, upload: 15 * 60000 };
+
+// BR1: `- Internal testing:` under `## Store signing` of docs/infra.md, lower case, backticks dropped; null when there is no line.
+function internalTestingLine(infraText) {
+  const lines = String(infraText || '').split('\n');
+  const start = lines.findIndex(l => /^##\s+Store signing\b/i.test(l));
+  for (let i = start + 1; start >= 0 && i < lines.length && !/^##\s/.test(lines[i]); i++) {
+    const m = /^\s*-\s*Internal testing:\s*(.*?)\s*$/i.exec(lines[i]);
+    if (m) return m[1].replace(/^`+|`+$/g, '').trim().toLowerCase();
+  }
+  return null;
+}
+// The reason the line does not turn the internal testing on, or null when it does.
+function lineProblem(value) {
+  if (value === 'every merge') return null;
+  if (value === null) return `docs/infra.md has no \`- Internal testing:\` line under \`## Store signing\`: ${VALUES}`;
+  if (value === 'off') return `the Internal testing line of docs/infra.md is off: ${VALUES}`;
+  return `the Internal testing line of docs/infra.md is "${value}", a value it does not take: ${VALUES}`;
+}
+
+// BR3b, AC12: the key, read once and removed from `env` whatever it holds; the message names the secret and its environment, never its value.
+function readKey(env) {
+  const raw = env[SECRET];
+  delete env[SECRET];
+  const where = `the secret ${SECRET} of the GitHub environment ${ENVIRONMENT}`;
+  if (!raw || !raw.trim()) return { stop: `${where} is empty or missing: add the JSON key of the service account there; nothing was packed or sent` };
+  let key; try { key = JSON.parse(raw); } catch { return { stop: `${where} is not valid JSON: paste the whole key file Google Cloud gave; nothing was packed or sent` }; }
+  if (!key || typeof key.client_email !== 'string' || typeof key.private_key !== 'string' || !/BEGIN [A-Z ]*PRIVATE KEY/.test(key.private_key)) return { stop: `${where} is not a service account key (it needs client_email and private_key); nothing was packed or sent` };
+  return { key: { email: key.client_email, privateKey: key.private_key } };
+}
+
+// One request: the real one over https, or the fake's answer. Resolves { status, json, text } or { timeout } or { error }; never rejects.
+function request({ method, url, headers = {}, body = null, timeoutMs = TIMEOUT_MS.call }) {
+  if (process.env.AGILE_PLAY_FAKE) {
+    const input = JSON.stringify({ method, url, headers, body: Buffer.isBuffer(body) ? null : body, ...(Buffer.isBuffer(body) ? { bodyBytes: body.length } : {}) });
+    const r = spawnSync(process.execPath, [process.env.AGILE_PLAY_FAKE], { input, encoding: 'utf8' });
+    let out = null; try { out = JSON.parse(r.stdout); } catch { return Promise.resolve({ error: `the fake Play answered nothing: ${(r.stderr || '').split('\n')[0]}` }); }
+    if (out.timeout) return Promise.resolve({ timeout: true });
+    let json = null; try { json = out.body ? JSON.parse(out.body) : null; } catch { /* text only */ }
+    return Promise.resolve({ status: out.status, json, text: out.body || '' });
+  }
+  return new Promise(resolve => {
+    const size = body === null ? 0 : Buffer.byteLength(body);
+    const req = https.request(url, { method, headers: { ...headers, 'Content-Length': size } }, res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => { const text = Buffer.concat(chunks).toString('utf8'); let json = null; try { json = text ? JSON.parse(text) : null; } catch { /* text only */ } resolve({ status: res.statusCode, json, text }); });
+    });
+    req.setTimeout(timeoutMs, () => { req.destroy(); resolve({ timeout: true }); });
+    req.on('error', e => resolve({ error: e.message }));
+    if (body !== null) req.write(body);
+    req.end();
+  });
+}
+const ok = r => r.status >= 200 && r.status < 300;
+// What Google said, one line, never the request: the error's message or its code.
+function said(r) {
+  if (r.timeout) return 'it timed out';
+  if (r.error) return r.error;
+  const e = r.json && r.json.error;
+  if (typeof e === 'string') return r.json.error_description ? `${e}: ${r.json.error_description}` : e;   // the token endpoint
+  return (e && (e.message || e.status)) || `HTTP ${r.status}`;                                            // the API: { error: { code, message, status } }
+}
+
+// BR3b: the JWT bearer grant, one hour at most.
+function assertion(key, now = Math.floor(Date.now() / 1000)) {
+  const part = o => Buffer.from(JSON.stringify(o)).toString('base64url');
+  const head = `${part({ alg: 'RS256', typ: 'JWT' })}.${part({ iss: key.email, scope: SCOPE, aud: TOKEN_URL, iat: now, exp: now + 3600 })}`;
+  return `${head}.${crypto.sign('RSA-SHA256', Buffer.from(head), key.privateKey).toString('base64url')}`;
+}
+async function login(key) {
+  let jwt; try { jwt = assertion(key); } catch { return { stop: `the private_key of the secret ${SECRET} (environment ${ENVIRONMENT}) cannot sign: paste the whole key file again; nothing was packed or sent` }; }
+  const body = new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion: jwt }).toString();
+  const r = await request({ method: 'POST', url: TOKEN_URL, headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body });
+  if (!ok(r) || !r.json || !r.json.access_token) return { stop: `Google refused the login of the service account in the secret ${SECRET} (environment ${ENVIRONMENT}): ${said(r)}; nothing was packed or sent` };
+  return { token: r.json.access_token };
+}
+
+// The calls of one package, the token held here only.
+function client(token, pkg) {
+  const auth = { Authorization: `Bearer ${token}` };
+  const at = rest => `${API}/${encodeURIComponent(pkg)}/edits${rest}`;
+  return {
+    insert: () => request({ method: 'POST', url: at(''), headers: { ...auth, 'Content-Type': 'application/json' }, body: '{}' }),
+    get: (id, part) => request({ method: 'GET', url: at(`/${id}/${part}`), headers: auth }),
+    remove: id => request({ method: 'DELETE', url: at(`/${id}`), headers: auth }),
+    upload: (id, bytes) => request({ method: 'POST', url: `${UPLOAD_API}/${encodeURIComponent(pkg)}/edits/${id}/bundles?uploadType=media`, headers: { ...auth, 'Content-Type': 'application/octet-stream' }, body: bytes, timeoutMs: TIMEOUT_MS.upload }),
+    track: (id, name, release) => request({ method: 'PUT', url: at(`/${id}/tracks/${name}`), headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ track: name, releases: [release] }) }),
+    commit: id => request({ method: 'POST', url: at(`/${id}:commit`), headers: auth }),
+  };
+}
+
+// AC9: an app the API does not find (or the account cannot reach) names the first upload by hand.
+// A 403 is the permission first: the account was not invited for this app, or without the permission.
+const notFound = (pkg, status) => (status === 403 ? `the service account in ${SECRET} has no access to ${pkg} in Google Play: invite it in Play Console (Users and permissions) for this app with "${PERMISSION}"; when the app has no release yet, upload the first .aab of ${pkg} by hand in Play Console (Testing > Internal testing)` : `Google Play has no app ${pkg} this service account can reach: upload the first .aab of ${pkg} by hand in Play Console (Testing > Internal testing; the API only changes an app that already has one), and invite the service account for this app with "${PERMISSION}"`);
+
+// BR4: a check edit (insert, bundles, tracks, delete): the highest versionCode Play already has and the name of the internal track.
+async function survey(api, pkg) {
+  const e = await api.insert();
+  if (e.status === 404 || e.status === 403) return { stop: notFound(pkg, e.status) };
+  if (!ok(e) || !e.json || !e.json.id) return { stop: `Google Play refused to open an edit of ${pkg}: ${said(e)}; nothing was packed or sent, ${RERUN}` };
+  const [bundles, tracks] = [await api.get(e.json.id, 'bundles'), await api.get(e.json.id, 'tracks')];
+  await api.remove(e.json.id);
+  if (!ok(bundles) || !ok(tracks)) return { stop: `Google Play did not list the bundles and tracks of ${pkg}: ${said(ok(bundles) ? tracks : bundles)}; nothing was packed or sent, ${RERUN}` };
+  const listed = ((tracks.json || {}).tracks || []);
+  const codes = [...((bundles.json || {}).bundles || []).map(b => Number(b.versionCode)), ...listed.flatMap(t => (t.releases || []).flatMap(rel => (rel.versionCodes || []).map(Number)))].filter(Number.isFinite);
+  const names = listed.map(t => t.track);
+  return { highest: codes.length ? Math.max(...codes) : 0, track: INTERNAL.find(n => names.includes(n)) || INTERNAL[0] };
+}
+
+// BR5-BR7: the send edit. Any failure deletes the edit, so nothing is published half-way; a draft app gets the release as draft (BR6).
+async function deliver(api, { pkg, track, versionCode, bytes, notes }) {
+  const e = await api.insert();
+  if (e.status === 404 || e.status === 403) return { stop: notFound(pkg, e.status) };
+  if (!ok(e) || !e.json || !e.json.id) return { stop: `Google Play refused to open an edit of ${pkg}: ${said(e)}; nothing was sent, ${RERUN}` };
+  const id = e.json.id;
+  const fail = async (what, r) => { await api.remove(id); return { stop: `${what} of ${pkg} failed: ${said(r)}. The edit was deleted, nothing was published and the merge stands: ${RERUN}` }; };
+  const up = await api.upload(id, bytes);
+  if (!ok(up)) return fail(`the upload of versionCode ${versionCode}`, up);
+  if (up.json && up.json.versionCode !== undefined && Number(up.json.versionCode) !== versionCode) return fail(`the upload (Play read versionCode ${up.json.versionCode}, the project has ${versionCode})`, { error: 'versionCode differs' });
+  const details = await api.get(id, 'details');
+  const language = (ok(details) && details.json && details.json.defaultLanguage) || 'en-US';
+  const release = status => ({ versionCodes: [String(versionCode)], status, releaseNotes: [{ language, text: notes }] });
+  let status = 'completed', t = await api.track(id, track, release(status));
+  const warnings = [];
+  if (!ok(t) && /draft app/i.test(said(t))) {
+    status = 'draft';
+    t = await api.track(id, track, release(status));
+    warnings.push(`${pkg} is a draft app in Play Console, so versionCode ${versionCode} went to the ${track} track as a draft: roll it out by hand in Play Console (Testing > Internal testing > the draft release > Review release > Start rollout)`);
+  }
+  if (!ok(t)) return fail(`the ${track} track update`, t);
+  const c = await api.commit(id);
+  if (!ok(c)) return fail('the commit of the edit', c);
+  return { status, warnings };
+}
+
+// One paragraph: the version, the commit and the merge subject, cut to 500 characters (edge E2, E3: sent as JSON, no other typed text).
+function releaseNotes({ version, versionCode, sha, subject }) {
+  const text = `${version} (versionCode ${versionCode}), commit ${sha}: ${String(subject || '').replace(/\s+/g, ' ').trim()}`;
+  return text.length > NOTES_MAX ? `${text.slice(0, NOTES_MAX - 3)}...` : text;
+}
+
+// The whole run after the key is read: login, check, then `pack()` (the caller's, only when Play does not hold the versionCode yet), then the send.
+// `pack` resolves { file, bytes } or { stop }. Resolves { ok, already?, track, status?, warnings, stop? }.
+async function send({ key, pkg, versionCode, version, sha, subject, pack }) {
+  const auth = await login(key);
+  if (auth.stop) return { ok: false, stop: auth.stop };
+  const api = client(auth.token, pkg);
+  const seen = await survey(api, pkg);
+  if (seen.stop) return { ok: false, stop: seen.stop };
+  if (versionCode <= seen.highest) return { ok: true, already: true, track: seen.track, line: `versionCode ${versionCode} of ${pkg} is already published (Play holds up to ${seen.highest}): nothing was packed or sent; the ship raises ApplicationVersion` };
+  const packed = await pack();
+  if (packed.stop) return { ok: false, stop: `${packed.stop}; nothing was sent, ${RERUN}` };
+  const sent = await deliver(api, { pkg, track: seen.track, versionCode, bytes: packed.bytes, notes: releaseNotes({ version, versionCode, sha, subject }) });
+  if (sent.stop) return { ok: false, stop: sent.stop };
+  return { ok: true, track: seen.track, status: sent.status, warnings: sent.warnings };
+}
+
+module.exports = { SECRET, ENVIRONMENT, PERMISSION, internalTestingLine, lineProblem, readKey, send, releaseNotes };
 },
 "scripts/publish-ovsx.js": function (module, exports, require, __dirname, __filename) {
 'use strict';
@@ -3005,17 +3378,24 @@ function pluginShip(kind, dry, dir) {
 // #263: a vscode-extension project keeps its version in the `version` of package.json; the two root fields of package-lock.json (the file's
 // own and the one of packages[""]) follow it. Text edits of the version lines only: indentation, line endings and every other byte stay.
 const FIELD = /("version"\s*:\s*")([^"]*)(")/;
+// #696 BR3: with prerelease.yml the stable keeps an even minor (the pre-release of M.m.p is M.(m+1).p): a feature, and a bug on an odd minor, go to the next even one.
+const evenBump = (version, kind) => {
+  const [major, minor] = semver(version);
+  if (kind === 'breaking' || (kind === 'bug' && minor % 2 === 0)) return bump(version, kind);
+  return `${major}.${minor % 2 === 0 ? minor + 2 : minor + 1}.0`;
+};
 function vscodeShip(kind, dry, dir) {
   const pkgFile = path.join(dir, 'package.json'), lockFile = path.join(dir, 'package-lock.json');
   const pkgText = read(pkgFile), lockText = read(lockFile);
   if (pkgText === null) return { ok: false, case: 'vscode-extension', lines: ['app version: package.json not found at the project root: nothing written'] };
   const current = (FIELD.exec(pkgText) || [])[2];
   if (!semver(current)) return { ok: false, case: 'vscode-extension', lines: [`app version: ${current === undefined ? 'no version in package.json' : `${current} in package.json is not MAJOR.MINOR.PATCH`}: set it by hand, nothing written`] };
-  const bumped = bump(current, kind);
+  const prerelease = fs.existsSync(path.join(dir, '.github', 'workflows', 'prerelease.yml'));
+  const bumped = prerelease ? evenBump(current, kind) : bump(current, kind);
   // Replaces the first version field at or after `from`.
   const set = (text, from) => { const m = FIELD.exec(text.slice(from)); return m ? text.slice(0, from + m.index) + m[1] + bumped + m[3] + text.slice(from + m.index + m[0].length) : text; };
   const writes = [[pkgFile, set(pkgText, 0)]];
-  const lines = [`app version: ${current} -> ${bumped} in package.json (${kind})`];
+  const lines = [`app version: ${current} -> ${bumped} in package.json (${kind}${prerelease ? ', even minor: the odd one is the pre-release of .github/workflows/prerelease.yml' : ''})`];
   if (lockText !== null) {
     let next = set(lockText, 0);
     const packages = next.indexOf('"packages"');
@@ -3082,6 +3462,10 @@ if (require.main === module) {
 //   node .github/scripts/agile-deploy.js        reads AGILE_ENVIRONMENT and AGILE_TAG from the environment (the workflow sets them)
 //   node .github/scripts/agile-deploy.js stage-build | stage-deploy   the two jobs of .github/workflows/staging.yml (#685): the package of a commit of the
 //           main branch built once (GHCR images sha-<commit>, the zips), then deployed to staging with its PublishContainer segments swapped for a pull
+//   node .github/scripts/agile-deploy.js prod-resolve | prod-deploy   the two jobs of .github/workflows/production.yml (#687): the stored package of a tag found and
+//           checked before the approval is asked, then deployed with the version of the tag; nothing is built
+//   node .github/scripts/agile-deploy.js prod-propose   the first job of the production.yml that production-pr.yml renders (#708): the release pull request of a tag, or the
+//           start of a rollback; the marker .github/scripts/agile-production.json turns this way of approving on, for prod-resolve and for the tag deploy too
 // Steps: parse docs/infra.md; stop when the environment, the tag or a secret is wrong (names only, values never printed); rebuild
 // AGILE_ARTIFACTS from the tag when the command uses it; run the command; poll the Check URL for 200 for up to 60 s; write the run summary.
 // With an Azure row in `## Cloud accounts` (#66) it also checks the azure/login the workflow made against the row, and cleans the account variables of the command's environment.
@@ -3535,7 +3919,7 @@ function readCapacity(row, env, root, command, environment) {
   const needEnv = holds.envs === 0, needPg = db.pg && holds.pgs === 0;
   const base = `/subscriptions/${row.subscription}/providers`, get = url => { const r = az(['rest', '--method', 'get', '--url', url], env); return r.code === 0 ? { body: json(r.stdout) } : { reason: azReason(r) }; };
   const shortages = [], parts = [];
-  let failed = null;
+  let failed = null, listed = false;   // #707: the capabilities list what the Region sells, which does not prove Azure will create a server for this subscription now
   if (needEnv) {
     const got = get(`${base}/Microsoft.App/locations/${region}/usages?api-version=2024-03-01`);
     const used = got.body && Array.isArray(got.body.value) ? got.body.value.find(v => v && v.name && v.name.value === 'ManagedEnvironmentCount') : null;
@@ -3553,13 +3937,20 @@ function readCapacity(row, env, root, command, environment) {
     else {
       const burst = cap.supportedServerEditions.find(e => e && e.name === 'Burstable');
       if (!burst || !(burst.supportedServerSkus || []).some(s => s && s.name === 'Standard_B1ms')) shortages.push(`PostgreSQL Flexible (Standard_B1ms is not offered in ${region})`);
-      else parts.push('PostgreSQL Flexible Standard_B1ms offered');
+      else { listed = true; parts.push('PostgreSQL Flexible Standard_B1ms listed, which does not prove Azure will create it'); }
     }
   }
   if (shortages.length) return { stop: `${environment}: Azure cannot host this environment in ${region}: ${shortages.join('; ')}. Change Region in docs/infra.md, or ask Azure for the quota (a support request of issue type "Service and subscription limits") — nothing ran` };
   if (failed) return unread(failed);
   if (db.sql) parts.push('Azure SQL not read (not covered)');
-  return { line: `Capacity: ok in ${region} (${parts.join('; ') || `already in ${row.resourceGroup}`})` };
+  return { line: `Capacity: ${listed ? 'no shortage found' : 'ok'} in ${region} (${parts.join('; ') || `already in ${row.resourceGroup}`})` };
+}
+// #707: the next step when the deploy command of an `aca` environment fails because Azure refused a SKU, which no read above can see; null when the output names none of the codes.
+// Called by the pipeline (below) and by scripts/publish.js with the output after the secrets are masked; no `az` call. No \b: a colour code may touch the word.
+function skuHint(output, row) {
+  const found = /SkuNotAvailable|CapacityNotAvailable|LocationIsOfferRestricted/.exec(output);
+  if (!found) return null;
+  return `Azure answered ${found[0]} in ${regionWord(row.region) || row.region}: the capacity read cannot see this refusal. Fix: another Region in docs/infra.md, with a new Resource group (the current one may already hold resources of the old Region), or a support request of issue type "Service and subscription limits"`;
 }
 
 // ---- Park and resume (#75). An `aca` environment is parked on demand (`publish.js park|resume`) and its stopped PostgreSQL server is started before a deploy
@@ -4211,9 +4602,10 @@ function vpsPrepare(env = process.env, home = require('os').homedir(), ssh = (ar
 
 // ---- Staging on every merge (#685): `stage-build` and `stage-deploy`, the two jobs of .github/workflows/staging.yml. One package per commit: an image per
 // deployable project in the registry (ghcr.io/<owner>/<image>:sha-<commit>) and the zips as the workflow artifact package-<commit>; the deploy pulls it, never builds.
-// Aspire staging (part 2 of #685), BR4: the Aspire rows staging.yml does not deploy: an `aca` AppHost (#695) and one without the image helper of profiles/sections/deploy-aspire.md.
-const STAGE_ACA = 'the Aspire recipe on Azure Container Apps deploys staging on a tag until #695';
+// Aspire staging (part 2 of #685), BR4: the Aspire rows staging.yml does not deploy: an AppHost without the image helper of profiles/sections/deploy-aspire.md
+// and (part 3, BR6) an `aca` one whose helper has no Azure Container Apps branch (profiles/sections/deploy-aca.md).
 const STAGE_NO_CODE = 'the AppHost has no Deploy:Image code (profiles/sections/deploy-aspire.md): staging deploys on a tag until it is added';
+const STAGE_ACA_NO_CODE = 'the AppHost has no Deploy:Image code for Azure Container Apps (profiles/sections/deploy-aca.md): staging deploys on a tag until it is added';
 const STAGE_RERUN = 'Rerun: Actions > Staging > Re-run (the same commit reuses its package); staging keeps what the command left, nothing was rolled back.';
 const PUBLISH_CONTAINER = /^dotnet\s+publish\s+("?)([^\s"-][^\s"]*)\1(?:\s.*)?\s[-/]t:PublishContainer(?:\s|$)/i;   // the project first, never an option
 const segmentsOf = command => String(command).split(/\s+&&\s+/);
@@ -4294,18 +4686,85 @@ function apphostProjects(root, command) {
 // One gate for stage-build and stage-deploy of an Aspire row: { quiet } (BR4: nothing deployed, a green run), { error } (BR7 and an unreadable AppHost:
 // the caller adds what did not run) or { projects } (BR1). A project resource declared with AddProject, not through the helper, is not swapped for its
 // image, so `aspire deploy` would build it: such an AppHost keeps its tag deploy, as one without the helper does.
+// Part 3 of #685 (aca), BR2: an `aca` AppHost's helper pulls the image from the environment's own ACR (its endpoint output) with the environment's registry
+// identity; the compose helper alone would deploy a container app that cannot pull, so it is not enough.
+const hasAcaImageCode = text => text.includes('Deploy:Image:') && text.includes('AZURE_CONTAINER_REGISTRY_ENDPOINT');
+// { projects, aca? } for the package, { quiet } (BR4, BR6) or { error } (BR7). `aca` carries the name of the Container Apps environment, whose ACR is
+// provisioned by the step provision-<name>-acr (measured on Aspire 17.0.0).
 function recipePackage(root, command, environment) {
   const target = deployTarget(root, command, environment);
   if (target.error) return { error: target.error };
-  if (target.target === 'aca') return { quiet: STAGE_ACA };
+  const onAca = target.target === 'aca', recipe = onAca ? 'deploy-aca.md' : 'deploy-aspire.md';
   const s = apphostSources(root, command);
+  if (onAca && (!s || !hasAcaImageCode(s.text))) return { quiet: STAGE_ACA_NO_CODE };
   if (!s || !s.text.includes('Deploy:Image:')) return { quiet: STAGE_NO_CODE };
   const bare = /\.AddProject(?:<Projects\.\w+>)?\s*\(\s*"([^"]*)"/.exec(s.text);
-  if (bare) return { quiet: `the AppHost declares "${bare[1]}" with AddProject, not through Deployed (profiles/sections/deploy-aspire.md): staging deploys on a tag until every project resource goes through it` };
+  if (bare) return { quiet: `the AppHost declares "${bare[1]}" with AddProject, not through Deployed (profiles/sections/${recipe}): staging deploys on a tag until every project resource goes through it` };
   const found = apphostProjects(root, command);
   if (found.error) return found;
   const bad = found.projects.map(imageProblem).find(Boolean);
-  return bad ? { error: bad.replace(/; the command did not run$/, '') } : found;
+  if (bad) return { error: bad.replace(/; the command did not run$/, '') };
+  if (!onAca) return found;
+  const cae = (/\.AddAzureContainerAppEnvironment\s*\(\s*"([^"]*)"/.exec(s.text) || [])[1] || 'cae';
+  if (!RESOURCE_NAME.test(cae)) return { error: `the Container Apps environment "${cae}" of the AppHost is not a resource name (a letter, then letters, digits and -)` };
+  return { ...found, aca: { environment: cae } };
+}
+// The variables that carry the run's token (GH_TOKEN, GITHUB_TOKEN): only gh and the import's argument get it.
+const TOKEN_NAME = /^(gh|github)_token$/i;
+const withoutToken = env => Object.fromEntries(Object.entries(env).filter(([k]) => !TOKEN_NAME.test(k)));
+// Part 3 of #685, BR7: `az acr import` with the token as an argument of a spawn, never a shell line (cli() goes through cmd.exe on Windows, so it is not used);
+// the runner is Linux. The token never reaches the output: it is masked before anything is said.
+function azImport(argv, env, token) {
+  const fake = process.env.AGILE_AZ_FAKE, o = { env, encoding: 'utf8', timeout: 10 * 60 * 1000 };
+  if (!fake && process.platform === 'win32') return { code: 127, out: 'the import runs on the Linux runner of staging.yml only' };
+  const r = fake ? spawnSync(process.execPath, [fake, ...argv], o) : spawnSync('az', argv, o);
+  const out = ((r.stdout || '') + (r.stderr || '')).split(token).join('***').trim();
+  return { code: r.error ? 127 : r.status, out };
+}
+// The ACRs of the row's resource group: { acrs: [{ name, server }] } (none when the group does not exist yet) | { error }.
+function groupAcrs(row, env) {
+  const g = groupLive(row, env);
+  if (g.error) return { error: `the resource group ${row.resourceGroup} could not be read (${g.error})` };
+  if (!g.exists) return { acrs: [] };
+  const r = az(['acr', 'list', ...inGroup(row), '-o', 'json'], env), list = json(r.stdout);
+  if (r.code !== 0 || !Array.isArray(list)) return { error: `the registries of ${row.resourceGroup} could not be listed (${azReason(r)})` };
+  const acrs = list.map(a => ({ name: String(a.name || ''), server: String(a.loginServer || '') }));
+  const odd = acrs.find(a => !/^[A-Za-z0-9]{5,50}$/.test(a.name));
+  return odd ? { error: `the registry "${odd.name}" of ${row.resourceGroup} is not an ACR name the plugin passes to az` } : { acrs };
+}
+// Part 3 of #685, BR3-BR4: finds the one ACR of the group (none: `aspire do provision-<environment>-acr` with the deploy's own arguments and environment, then
+// again), and imports each image of the package from GHCR into it, same repository and tag, unless the ACR already holds it. { lines } | { error }.
+function acaImport(pkg, { row, base, runEnv, root, command, commit, registry, mask = s => s }) {
+  const token = process.env.GH_TOKEN || process.env.GITHUB_TOKEN || '';
+  if (!token) return { error: 'no GH_TOKEN for the import from GHCR (the Deploy step of staging.yml passes github.token)' };
+  const azEnv = withoutToken(base), lines = [];
+  let found = groupAcrs(row, azEnv);
+  if (found.error) return found;
+  if (!found.acrs.length) {
+    // `aspire do` has no --clear-cache (measured on Aspire 17.0.0: it is read as a step name), the only argument of the deploy it does not take.
+    const step = `provision-${pkg.environment}-acr`;
+    // Review: only the `aspire deploy` segment; a step chained after it (`&& ...`) would otherwise run before the images are in the ACR.
+    const line = segmentsOf(command)[0].trim().replace(/^aspire\s+deploy\b/, `aspire do ${step}`).replace(/(^|\s)--clear-cache(?=\s|$)/g, '');
+    console.log(`No ACR in ${row.resourceGroup} yet: ${line}`);
+    const ran = spawnSync(line, { cwd: root, env: runEnv, shell: true, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: 30 * 60 * 1000 });
+    console.log(mask(((ran.stdout || '') + (ran.stderr || '')).split(token).join('***')));
+    if (ran.error || ran.status !== 0) return { error: `the ACR of ${row.resourceGroup} could not be provisioned (aspire do ${step} exited ${ran.error ? ran.error.code || ran.error.message : ran.status})` };
+    found = groupAcrs(row, azEnv);
+    if (found.error) return found;
+    lines.push(`ACR provisioned in ${row.resourceGroup} (aspire do ${step})`);
+  }
+  if (found.acrs.length !== 1) return { error: `${row.resourceGroup} holds ${found.acrs.length ? `${found.acrs.length} registries (${found.acrs.map(a => a.name).join(', ')})` : 'no registry after the provisioning step'}: the deploy imports into the one ACR of the environment; remove the others or deploy on a tag` };
+  const acr = found.acrs[0].name, user = /^[A-Za-z0-9_.[\]-]+$/.test(process.env.GITHUB_ACTOR || '') ? process.env.GITHUB_ACTOR : 'x-access-token';
+  const imported = [], present = [];
+  for (const p of pkg.projects) {
+    const image = `${p.image}:sha-${commit}`;
+    if (az(['acr', 'repository', 'show', '--name', acr, '--image', image, ...sub(row), '-o', 'json'], azEnv).code === 0) { present.push(image); continue; }
+    const r = azImport(['acr', 'import', '--name', acr, ...sub(row), '--source', storedImage(registry, p.image, commit), '--image', image, '--username', user, '--password', token], azEnv, token);
+    if (r.code !== 0) return { error: `${image} could not be imported from ${registry} into the ACR ${acr} (${firstLine(r.out)})${imported.length ? `; imported before it: ${imported.join(', ')}` : ''}` };
+    imported.push(image);
+  }
+  lines.push(`ACR ${acr}: ${imported.length ? `imported ${imported.join(', ')}` : 'nothing imported'}${present.length ? `; already there: ${present.join(', ')}` : ''}`);
+  return { lines };
 }
 // BR4: each `dotnet publish <project> ... -t:PublishContainer` segment becomes a pull of the stored image and a tag to the name and version compose reads;
 // every other segment is kept as declared, in order. { command } | { error }.
@@ -4326,10 +4785,12 @@ function stageCommand(command, root, registry, commit, version) {
   return { command: out.join(' && ') };
 }
 // The run that holds the zips of a commit (the artifact package-<commit>, not expired), or null.
-function storedPackage(env, commit, root) {
+// With `branch` (#687) only a run of that branch counts: the artifact of another branch is not the package staging had. `head_branch` is only a name: a pull
+// request from a fork whose branch is also the main one leaves its artifacts here, so the run's head must be this repository (review #687, S1).
+function storedPackage(env, commit, root, branch = null) {
   const r = cli('gh', 'AGILE_GH_FAKE', ['api', `repos/${env.GITHUB_REPOSITORY}/actions/artifacts?name=package-${commit}`], env, root);
   const j = r.code === 0 ? json(r.stdout) : null;
-  const hit = j && Array.isArray(j.artifacts) && j.artifacts.find(a => a && a.name === `package-${commit}` && !a.expired && a.workflow_run && a.workflow_run.id);
+  const hit = j && Array.isArray(j.artifacts) && j.artifacts.find(a => a && a.name === `package-${commit}` && !a.expired && a.workflow_run && a.workflow_run.id && a.workflow_run.head_repository_id === a.workflow_run.repository_id && (!branch || a.workflow_run.head_branch === branch));
   return hit ? String(hit.workflow_run.id) : null;
 }
 const stageOutput = (env, key, value) => { if (env.GITHUB_OUTPUT) fs.appendFileSync(env.GITHUB_OUTPUT, `${key}=${value}\n`); };
@@ -4344,8 +4805,8 @@ function stageBuild(env = process.env, root = process.cwd()) {
   if (!target) return fail(`docs/infra.md has no environment "${environment}" (it has: ${infra.environments.map(e => e.name).join(', ')})`);
   const nothing = why => { console.log(`::notice::${why}`); say('Nothing deployed', /[.:]$/.test(why) ? why : `${why}.`); stageOutput(env, 'deploy', 'false'); return 0; };
   if (!target.command) return nothing(`${target.name} declares no deploy command in docs/infra.md: nothing was built`);
-  // Aspire staging (part 2 of #685): an Aspire compose row's package is the AppHost's project resources (BR1); an `aca` row and an AppHost without the image helper build nothing and
-  // skip the deploy job (BR4). The resources and their images are checked before any command (BR7).
+  // Aspire staging (parts 2 and 3 of #685): an Aspire row's package, compose or aca, is the AppHost's project resources (BR1); an AppHost without the image helper (an `aca` one:
+  // without its aca branch) builds nothing and skips the deploy job (BR4, BR6). The resources and their images are checked before any command (BR7).
   const recipe = isRecipe(target.command) ? recipePackage(root, target.command, target.name) : null;
   if (recipe && recipe.quiet) return nothing(recipe.quiet);
   if (recipe && recipe.error) return fail(`${recipe.error}; nothing was built`);
@@ -4382,15 +4843,387 @@ function stageBuild(env = process.env, root = process.cwd()) {
   return 0;
 }
 
-// `node agile-deploy.js` (the tag deploy of deploy.yml and deploy-vps.yml), or `stage-deploy` (#685, the deploy job of staging.yml: the commit of AGILE_COMMIT).
+// ---- Production after the tester's approval (#687): `prod-resolve` and `prod-deploy`, the two jobs of .github/workflows/production.yml. `prod-resolve` runs before
+// anybody is asked to approve: it finds the stored package of a tag (BR2), proves that staging deployed it (BR4) and that the GitHub environment has a required
+// reviewer (BR5), and says promotion or rollback (BR3). `prod-deploy` is main() below with the package of that commit and the version of the tag. Nothing is built.
+const PROD_TAG = /^v\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
+const PROD_RERUN = 'Rerun: Actions > Production > Re-run jobs (the same package, a new approval). Nothing was rolled back. Rollback: Actions > Production > Run workflow with the previous tag, or /agile:publish <environment> <previous tag>; a database migration is not undone.';
+// One read of the GitHub API with the run's token. gh is spawned directly: a URL with `&` would not survive cmd.exe (cli() above). { json } | { error, missing }.
+function ghRead(url, env = process.env) {
+  const fake = process.env.AGILE_GH_FAKE;
+  const r = spawnSync(fake ? process.execPath : 'gh', [...(fake ? [fake] : []), 'api', url], { env, encoding: 'utf8', timeout: 60 * 1000, windowsHide: true, maxBuffer: 64 * 1024 * 1024 });
+  const said = String(r.stderr || r.stdout || '').split(/\r?\n/).map(x => x.trim()).find(Boolean);
+  if (r.error || r.status !== 0) return { error: r.error ? String(r.error.code || r.error.message) : said || `gh exited ${r.status}`, missing: /HTTP 404/.test(`${r.stderr}${r.stdout}`) };
+  const j = json(r.stdout);
+  return j ? { json: j } : { error: 'gh answered something that is not JSON' };
+}
+// BR5: the rule `required_reviewers` of a GitHub environment, also read by `sync.js pipeline production`. { ok, warning? } | { none: <what to set> } | { error }.
+function reviewerRule(repository, environment, env = process.env) {
+  const found = ghRead(`repos/${repository}/environments/${encodeURIComponent(environment)}`, env);
+  if (found.error && !found.missing) return { error: found.error };
+  const rule = found.json && (found.json.protection_rules || []).find(x => x && x.type === 'required_reviewers' && (x.reviewers || []).length);
+  // Review #687, S3: with no deployment branch policy a run dispatched from any branch asks for the same approval, with that branch's own checks.
+  const warnings = rule ? [...(rule.prevent_self_review ? [] : [`the GitHub environment ${environment} lets the person who starts the run approve it (Prevent self-review is off in Settings > Environments > ${environment})`]),
+    ...(found.json.deployment_branch_policy === null ? [`the GitHub environment ${environment} accepts a run of any branch: allow only the main branch under Settings > Environments > ${environment} > Deployment branches and tags`] : [])] : [];
+  if (rule) return { ok: true, ...(warnings.length ? { warning: warnings.join('; ') } : {}) };
+  // A 404 is an environment that does not exist, or a token that cannot see the repository: the repository's own answer tells them apart.
+  const repo = ghRead(`repos/${repository}`, env);
+  if (repo.error && !found.json) return { error: repo.error };
+  return { none: `the GitHub environment ${environment} ${found.json ? 'has no required reviewer' : 'does not exist'}: add at least one under Settings > Environments > ${environment} > Required reviewers${repo.json && repo.json.private === false ? '' : '; a private repository has that setting only on GitHub Enterprise, and the release pull request of agile-canary#708 is for the others'}` };
+}
+// Every attempt of the jobs of the runs of a workflow that `match`, the newest runs first. { jobs } | { error }; a workflow the repository does not have has no runs.
+// Two lists: the plain one is current but ends at 100 runs; a filtered one (`branch`, `head_sha`, `event`) reaches older runs and lags minutes behind (seen in the
+// live run of #687), so a release right after its staging deploy would be refused. The filter is applied here, whatever the list answered.
+function workflowJobs(repository, workflow, query, match, env, most = 100) {
+  const runs = new Map();
+  for (const q of ['per_page=100', query]) {
+    const got = ghRead(`repos/${repository}/actions/workflows/${workflow}/runs?${q}`, env);
+    if (got.error) return got.missing ? { jobs: [] } : got;
+    for (const run of got.json.workflow_runs || []) if (match(run)) runs.set(run.id, run);
+  }
+  const jobs = [];
+  for (const run of [...runs.values()].sort((a, b) => b.id - a.id).slice(0, most)) {
+    const got = ghRead(`repos/${repository}/actions/runs/${run.id}/jobs?filter=all&per_page=100`, env);
+    if (got.error) return got;
+    jobs.push(...(got.json.jobs || []));
+  }
+  return { jobs };
+}
+// The board step runs only after a deploy that deployed (#688): a green job without it can have deployed nothing. 'yes' | 'no' | 'unknown' (a workflow without the step).
+function jobDeployed(job) {
+  const mark = (job.steps || []).find(s => s.name === 'Mark the board');
+  if (mark) return mark.conclusion === 'success' ? 'yes' : 'no';
+  return job.conclusion === 'success' ? 'unknown' : 'no';
+}
+// BR4: a run of staging.yml on the main branch deployed that commit. A manual run names its commit, so its own head is another one. null | the reason it stops.
+function stagingProof(repository, commit, staging, branch, env) {
+  const name = `Deploy ${commit} to ${staging}`, short = commit.slice(0, 7), on = `branch=${encodeURIComponent(branch)}&per_page=100`;
+  let unknown = false;
+  for (const [query, match] of [[`head_sha=${commit}&${on}`, x => x.head_sha === commit], [`event=workflow_dispatch&${on}`, x => x.event === 'workflow_dispatch']]) {
+    const found = workflowJobs(repository, 'staging.yml', query, x => x.head_branch === branch && match(x), env);
+    if (found.error) return `the runs of staging.yml could not be read (${found.error}): staging is not proven for ${short}`;
+    const said = found.jobs.filter(j => j.name === name).map(jobDeployed);
+    if (said.includes('yes')) return null;
+    unknown = unknown || said.includes('unknown');
+  }
+  if (unknown) return `the job "${name}" of staging.yml has no step "Mark the board", which proves the deploy: /agile:sync names the edits; then run Actions > Staging with the commit ${commit}`;
+  return `${staging} never deployed ${commit} (${short}): production only gets a package the tester could test. Wait for its run of staging.yml, or run Actions > Staging > Run workflow with that commit, then start this again`;
+}
+// BR3: the tag of the last deploy to production: a run of production.yml or a manual run of the tag workflow. { tag } (null: none found) | { error }.
+function lastDeployed(repository, environment, tagWorkflow, env, pushed = false) {
+  const found = [];
+  for (const workflow of ['production.yml', tagWorkflow]) {
+    // #708: with the release pull request a production deploy is a push run too.
+    const any = pushed && workflow === 'production.yml';
+    const got = workflowJobs(repository, workflow, any ? 'event=push&per_page=30' : 'event=workflow_dispatch&per_page=30', x => x.event === 'workflow_dispatch' || (any && x.event === 'push'), env, 30);
+    if (got.error) return got;
+    for (const job of got.jobs) {
+      const tag = String(job.name || '').startsWith('Deploy ') && String(job.name).endsWith(` to ${environment}`) ? job.name.slice(7, -` to ${environment}`.length) : '';
+      if (PROD_TAG.test(tag) && jobDeployed(job) !== 'no') found.push({ tag, at: String(job.completed_at || '') });
+    }
+  }
+  found.sort((a, b) => (a.at < b.at ? 1 : -1));
+  return { tag: found.length ? found[0].tag : null };
+}
+// Two tags by version: numbers as numbers, a pre-release before its release. Negative when `a` is the older one.
+function compareTags(a, b) {
+  const parts = t => { const [core, ...pre] = t.slice(1).split('+')[0].split('-'); return { core: core.split('.').map(Number), pre: pre.join('-') }; };
+  const x = parts(a), y = parts(b);
+  for (let i = 0; i < 3; i++) if (x.core[i] !== y.core[i]) return x.core[i] - y.core[i];
+  if (!x.pre || !y.pre) return (x.pre ? -1 : 0) + (y.pre ? 1 : 0);
+  return x.pre.localeCompare(y.pre, 'en', { numeric: true });
+}
+// The segment of a command that would build on the runner, or null: production only gets what staging had.
+const buildSegment = command => segmentsOf(command).find(s => /\bdotnet\s+(publish|build|pack)\b/.test(s) || /\bdocker\b.*(\s--build|\sbuild|\sbake)(\s|$)/.test(s)) || null;
+// ---- Production through the release pull request (#708): a private repository below Enterprise has no required reviewer, so the approval is the one of a pull request
+// from release/<tag> to the stable branch. The marker beside this script turns it on and names that branch; a marker that cannot be read stops, never opens the way.
+const MARKER = 'agile-production.json';
+// null (no marker) | { stable } | { error }.
+function productionMarker(dir = __dirname) {
+  const file = path.join(dir, MARKER);
+  if (!fs.existsSync(file)) return null;
+  let j = null; try { j = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')); } catch { /* below */ }
+  if (!j || j.approval !== 'release-pr' || typeof j.stable !== 'string' || !/^\w[\w./-]*$/.test(j.stable)) return { error: `.github/scripts/${MARKER} is not { "approval": "release-pr", "stable": "<branch>" }: how production is approved is unknown` };
+  return { stable: j.stable };
+}
+// One write of the GitHub API with the run's token, the body on stdin. { json } (null when the answer is empty) | { error, forbidden }.
+function ghSend(method, url, body, env = process.env) {
+  const fake = process.env.AGILE_GH_FAKE, argv = ['api', '-X', method, url, ...(body ? ['--input', '-'] : [])];
+  const r = spawnSync(fake ? process.execPath : 'gh', [...(fake ? [fake] : []), ...argv], { env, input: body ? JSON.stringify(body) : '', encoding: 'utf8', timeout: 60 * 1000, windowsHide: true, maxBuffer: 64 * 1024 * 1024 });
+  const said = String(r.stderr || r.stdout || '').split(/\r?\n/).map(x => x.trim()).find(Boolean);
+  if (r.error || r.status !== 0) return { error: r.error ? String(r.error.code || r.error.message) : said || `gh exited ${r.status}`, forbidden: /HTTP 403/.test(`${r.stderr}${r.stdout}`) };
+  return { json: json(r.stdout) };
+}
+// Every row of a GitHub list, 100 at a time: a review or a pull request on a later page counts too. { rows } | { error }.
+function ghList(url, env) {
+  const rows = [];
+  for (let page = 1; page <= 50; page++) {
+    const got = ghRead(`${url}${url.includes('?') ? '&' : '?'}per_page=100&page=${page}`, env);
+    if (got.error) return got;
+    if (!Array.isArray(got.json)) return { error: `${url.split('?')[0]} answered no list` };
+    rows.push(...got.json);
+    if (got.json.length < 100) return { rows };
+  }
+  return { error: `${url.split('?')[0]} has more than 5000 rows` };
+}
+// The merge commits of the stable branch's own line (first parents) whose second parent is `ref`. A merge inside the main branch's history can have a tag's commit as
+// a parent too, and reaches the stable branch with a later release: only the branch's own line proves that this very tag was merged.
+function stableMerges(git, ref, stable) {
+  const r = git('rev-list', '--first-parent', '--parents', `origin/${stable}`);
+  return r.ok ? r.out.split(/\r?\n/).map(l => l.split(' ')).filter(p => p.length === 3 && p[2] === ref).map(p => p[0]) : [];
+}
+// BR8: the active rules of the stable branch (rulesets: the run's token cannot read the classic protection). null | the reason it stops.
+function stableRules(repository, stable, env) {
+  const got = ghList(`repos/${repository}/rules/branches/${encodeURIComponent(stable)}`, env);
+  if (got.error) return `the rules of ${stable} could not be read (${got.error}): its protection is not proven`;
+  const pulls = got.rows.filter(x => x && x.type === 'pull_request').map(x => x.parameters || {}), missing = [];
+  if (!pulls.length) missing.push('a rule that requires a pull request before merging');
+  else {
+    if (!pulls.some(p => p.required_approving_review_count >= 1)) missing.push('at least one required approval');
+    if (!pulls.some(p => Array.isArray(p.allowed_merge_methods) && p.allowed_merge_methods.join() === 'merge')) missing.push('"Merge" as the only allowed merge method');
+  }
+  if (!got.rows.some(x => x && x.type === 'non_fast_forward')) missing.push('the block of force pushes');
+  return missing.length ? `the active rules of ${stable} lack ${missing.join(', ')}: add it in a branch ruleset under Settings > Rules > Rulesets` : null;
+}
+// BR9: the environment accepts the stable branch and nothing else, so no other ref takes its secrets. null | the reason it stops.
+function environmentOnly(repository, environment, stable, env) {
+  const at = `repos/${repository}/environments/${encodeURIComponent(environment)}`, fix = `allow only the branch ${stable} under Settings > Environments > ${environment} > Deployment branches and tags`;
+  const got = ghRead(at, env);
+  if (got.error) return got.missing ? `the GitHub environment ${environment} does not exist: create it, and ${fix}` : `the GitHub environment ${environment} could not be read (${got.error})`;
+  const policy = got.json.deployment_branch_policy;
+  if (!policy || !policy.custom_branch_policies) return `the GitHub environment ${environment} accepts ${policy ? 'every protected branch' : 'every branch and tag'}: ${fix}`;
+  const list = ghRead(`${at}/deployment-branch-policies?per_page=100`, env);
+  if (list.error) return `the deployment branches of the GitHub environment ${environment} could not be read (${list.error})`;
+  const all = list.json.branch_policies || [], others = all.filter(p => p.type !== 'branch' || p.name !== stable);
+  if (others.length) return `the GitHub environment ${environment} also accepts ${others.map(p => `the ${p.type || 'ref'} ${p.name}`).join(', ')}: ${fix}`;
+  return all.length ? null : `the GitHub environment ${environment} does not accept ${stable}: ${fix}`;
+}
+// BR6: what is wrong with the approval of a pull request for the commit `ref` of `tag`; { by } when nothing is.
+function pullProof(repository, pr, tag, ref, stable, git, env) {
+  const head = pr.head || {}, no = why => ({ why: `the release pull request #${pr.number} (${pr.html_url}) ${why}` });
+  if (head.ref !== `release/${tag}` || (pr.base || {}).ref !== stable || !same((head.repo || {}).full_name, repository)) return no(`is not one from release/${tag} of ${repository} to ${stable}`);
+  if (head.sha !== ref) return no(`has the head ${String(head.sha).slice(0, 7)}, not the commit of ${tag} (${ref.slice(0, 7)})`);
+  if (!pr.merged_at) return no('is not merged');
+  if (!stableMerges(git, ref, stable).includes(pr.merge_commit_sha)) return no(`was not merged with a merge commit that has the commit of ${tag} (${ref.slice(0, 7)}) as a parent on ${stable}`);
+  const got = ghList(`repos/${repository}/pulls/${pr.number}/reviews`, env);
+  if (got.error) return no(`has reviews that could not be read (${got.error})`);
+  // The latest state of each reviewer; a comment changes no state. The list is in chronological order.
+  const latest = new Map();
+  for (const r of got.rows) if (['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state)) latest.set((r.user || {}).login || 'ghost', r);
+  const refused = [...latest].find(([, r]) => r.state === 'CHANGES_REQUESTED');
+  if (refused) return no(`has changes requested by ${refused[0]}`);
+  for (const [login, r] of latest) {
+    if (r.state !== 'APPROVED' || r.commit_id !== ref || (r.user || {}).type !== 'User' || same(login, (pr.user || {}).login)) continue;
+    const may = ghRead(`repos/${repository}/collaborators/${encodeURIComponent(login)}/permission`, env);
+    if (may.error && !may.missing) return no(`has an approval of ${login} whose permission could not be read (${may.error})`);
+    if (may.json && ['admin', 'write'].includes(may.json.permission)) return { by: login };
+  }
+  return no(`has no approval that counts: a person with write permission, who is not its author, on the commit ${ref.slice(0, 7)}`);
+}
+// The release pull requests to the stable branch, open and closed, newest first. { rows } | { error }.
+const releasePulls = (repository, stable, env) => ghList(`repos/${repository}/pulls?state=all&base=${encodeURIComponent(stable)}`, env);
+const tagOfPull = (pr, repository) => { const ref = String((pr.head || {}).ref), tag = ref.startsWith('release/') ? ref.slice(8) : ''; return PROD_TAG.test(tag) && same((pr.head.repo || {}).full_name, repository) ? tag : null; };
+// BR6 for a tag: { pr, by } approved and merged | { why } a merged one that fails the proof | { none } no merged one.
+function tagProof(repository, pulls, tag, ref, stable, git, env) {
+  let why = null;
+  for (const pr of pulls.filter(p => p.merged_at && tagOfPull(p, repository) === tag)) {
+    const said = pullProof(repository, pr, tag, ref, stable, git, env);
+    if (said.by) return { pr, by: said.by };
+    why = why || said.why;
+  }
+  return why ? { why } : { none: true };
+}
+const gitIn = root => (...a) => { const r = spawnSync('git', a, { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }); return { ok: r.status === 0, out: (r.stdout || '').trim() }; };
+const sayIn = env => text => { console.log(`\n${text}`); if (env.GITHUB_STEP_SUMMARY) fs.appendFileSync(env.GITHUB_STEP_SUMMARY, `${text}\n`); };
+// T3 of #687: the tag is checked before any other command. { ref } the commit it names, on the main branch | { error }.
+function tagCommit(git, tag, branch) {
+  if (!PROD_TAG.test(tag)) return { error: `"${tag}" is not a tag like v0.3.0` };
+  const at = git('rev-parse', '--verify', '--quiet', `refs/tags/${tag}^{commit}`);
+  if (!at.ok) return { error: `the tag ${tag} does not exist` };
+  // The Deploy command is read at the tag: only a commit of the main branch chooses what runs with production's secrets.
+  if (!git('merge-base', '--is-ancestor', at.out, `origin/${branch}`).ok) return { error: `the commit of ${tag} (${at.out.slice(0, 7)}) is not on ${branch}` };
+  return { ref: at.out };
+}
+
+// `node agile-deploy.js prod-propose`, the job of a dispatch, from a full checkout of the main branch with its tags. An approved tag is a rollback (BR10): the output
+// deploy=true on the stable branch, a dispatch of this workflow there from any other. Any other tag gets its release pull request (BR3 to BR5), and nothing is deployed.
+function prodPropose(env = process.env, root = process.cwd()) {
+  const tag = env.AGILE_TAG || '', environment = env.AGILE_ENVIRONMENT || '', branch = env.AGILE_BRANCH || 'main', repository = env.GITHUB_REPOSITORY || '';
+  const say = sayIn(env), git = gitIn(root), marker = productionMarker();
+  const fail = why => { console.log(`::error::${why}`); say(`## Not deployed\n\n${why}\n\n${environment} is as it was.`); return 1; };
+  const at = tagCommit(git, tag, branch);
+  if (at.error) return fail(at.error);
+  if (!marker || marker.error) return fail(marker ? marker.error : `.github/scripts/${MARKER} is missing: it names the stable branch`);
+  const { stable } = marker, ref = at.ref;
+  const open = stableRules(repository, stable, env) || environmentOnly(repository, environment, stable, env);
+  if (open) return fail(open);
+  const listed = releasePulls(repository, stable, env);
+  if (listed.error) return fail(`the pull requests to ${stable} could not be read (${listed.error})`);
+  const proof = tagProof(repository, listed.rows, tag, ref, stable, git, env);
+  if (proof.why) return fail(proof.why);
+  if (proof.pr) {
+    // #687 BR11: the push run of the merge that has not ended is reported, never doubled. The plain list: a filtered one lags minutes behind (workflowJobs).
+    const runs = ghRead(`repos/${repository}/actions/workflows/production.yml/runs?per_page=100`, env);
+    if (runs.error) return fail(`the runs of production.yml could not be read (${runs.error}): a deploy of ${tag} that is going would be doubled`);
+    const going = (runs.json.workflow_runs || []).find(x => x.event === 'push' && x.head_sha === proof.pr.merge_commit_sha && x.status && x.status !== 'completed');
+    if (going) { say(`## Already going\n\n${tag} was approved by ${proof.by} in ${proof.pr.html_url} and the run of its merge has not ended (${going.status}): ${going.html_url}. Nothing was started.`); return 0; }
+    if (env.GITHUB_REF === `refs/heads/${stable}`) { say(`${tag} was approved by ${proof.by} in ${proof.pr.html_url}: it is deployed again with no new pull request.`); stageOutput(env, 'deploy', 'true'); return 0; }
+    const sent = ghSend('POST', `repos/${repository}/actions/workflows/production.yml/dispatches`, { ref: stable, inputs: { tag } }, env);
+    if (sent.error) return fail(`${tag} is approved, but the run on ${stable} did not start (${sent.error}): gh workflow run production.yml --ref ${stable} -f tag=${tag}`);
+    say(`## Started on ${stable}\n\n${tag} was approved by ${proof.by} in ${proof.pr.html_url}. The environment ${environment} only accepts ${stable}, so the deploy is a new run of this workflow there.`);
+    return 0;
+  }
+  const others = listed.rows.map(pr => ({ pr, tag: tagOfPull(pr, repository) })).filter(x => x.tag && x.tag !== tag);
+  const newer = others.find(x => (x.pr.state === 'open' || x.pr.merged_at) && compareTags(x.tag, tag) > 0);
+  if (newer) return fail(`${tag} is older than ${newer.tag}, whose release pull request is ${newer.pr.merged_at ? 'merged' : 'open'} (${newer.pr.html_url}), and was never approved: release a newer version`);
+  const pack = prodPackage({ tag, ref, environment, branch, repository, stable }, git, env, root);
+  if (pack.error) return fail(pack.error);
+  let pr = listed.rows.find(p => p.state === 'open' && tagOfPull(p, repository) === tag);
+  if (pr && pr.head.sha !== ref) return fail(`the release pull request ${pr.html_url} is at ${String(pr.head.sha).slice(0, 7)}, not at the commit of ${tag} (${ref.slice(0, 7)}): close it, delete release/${tag} and start this again`);
+  const found = !!pr, name = `release/${tag}`;
+  if (!pr) {
+    const now = ghRead(`repos/${repository}/git/ref/heads/${name}`, env), head = now.json && (now.json.object || {}).sha;
+    if (now.error && !now.missing) return fail(`the branch ${name} could not be read (${now.error})`);
+    if (now.json && head !== ref) return fail(`the branch ${name} is at ${String(head).slice(0, 7)}, not at the commit of ${tag} (${ref.slice(0, 7)}): delete it and start this again`);
+    if (!now.json) {
+      const made = ghSend('POST', `repos/${repository}/git/refs`, { ref: `refs/heads/${name}`, sha: ref }, env);
+      // BR4: the run's token may not write a ref whose workflow files differ from the default branch's.
+      if (made.error) return fail(made.forbidden ? `GitHub refused the branch ${name} to the run's token (${made.error}), as it does when the workflow files of ${tag} differ from the default branch's. Run this on your machine, then start this workflow again with ${tag}: git push origin ${ref}:refs/heads/${name}` : `the branch ${name} was not created (${made.error}): start this again`);
+    }
+    const notes = git('show', `${ref}:docs/releases/${tag}.md`);
+    const body = [`Approve this pull request and merge it with **Create a merge commit** to send ${tag} to ${environment}. Close it to leave ${environment} as it is.`, '', `The package is the one ${env.AGILE_STAGING || 'staging'} deployed (commit ${pack.found.commit}): nothing is built.`, '', notes.ok && notes.out ? notes.out : `No notes in docs/releases/${tag}.md.`].join('\n');
+    const opened = ghSend('POST', `repos/${repository}/pulls`, { title: `Release ${tag}`, head: name, base: stable, body: body.slice(0, 60000) }, env);
+    if (opened.error || !opened.json) return fail(`the release pull request of ${tag} was not opened (${opened.error || 'no answer'}): ${/not permitted to create/.test(opened.error || '') ? 'turn on Settings > Actions > General > Allow GitHub Actions to create and approve pull requests, then ' : ''}start this again`);
+    pr = opened.json;
+  }
+  // BR5: one release pull request; a run that stopped halfway finishes here the next time.
+  const closed = [];
+  for (const old of others.filter(x => x.pr.state === 'open')) {
+    const at = `repos/${repository}`;
+    const bad = [['POST', `${at}/issues/${old.pr.number}/comments`, { body: `Replaced by ${pr.html_url} (${tag}), which carries everything of ${old.tag}.` }], ['PATCH', `${at}/pulls/${old.pr.number}`, { state: 'closed' }]].map(c => ghSend(...c, env)).find(x => x.error);
+    if (bad) return fail(`${pr.html_url} is open, but the older ${old.pr.html_url} was not closed (${bad.error}): start this again`);
+    const gone = ghSend('DELETE', `${at}/git/refs/heads/release/${old.tag}`, null, env);
+    if (gone.error) console.log(`::warning::the branch release/${old.tag} was not deleted (${gone.error}): delete it by hand`);
+    closed.push(old.pr.html_url);
+  }
+  say([`## ${tag}: waiting for approval`, '', `- Release pull request: ${pr.html_url}${found ? ' (already open)' : ''}`, `- Package: the commit ${pack.found.commit}, the one ${env.AGILE_STAGING || 'staging'} deployed`, ...closed.map(u => `- Closed: ${u} (older)`), '',
+    `A person with write permission approves it and merges it with a merge commit; the push to ${stable} then deploys ${environment}. Nothing was deployed by this run.`].join('\n'));
+  return 0;
+}
+// The commits a push to the stable branch brought that the release lacks, as the message names them.
+const extraCommits = (git, from, to) => { const list = git('log', '--no-merges', '--format=%h %s', '-5', `${from}..${to}`); return (list.ok && list.out) || git('log', '-1', '--format=%h %s', to).out || to; };
+// BR6, BR7: the tag a run of the stable branch may deploy. { tag, ref, pr, by } | { error }. A push names it by the pull request of its merge commit, a dispatch by its input.
+function approvedTag({ environment, branch, repository, stable }, git, env) {
+  const push = env.GITHUB_EVENT_NAME === 'push', commit = env.GITHUB_SHA || '';
+  let tag = env.AGILE_TAG || '', ref = '';
+  if (!push) { const at = tagCommit(git, tag, branch); if (at.error) return at; ref = at.ref; } else if (!/^[0-9a-f]{40}$/.test(commit)) return { error: `"${commit}" is not a full commit id (GITHUB_SHA)` };
+  const open = stableRules(repository, stable, env) || environmentOnly(repository, environment, stable, env);
+  if (open) return { error: open };
+  const listed = releasePulls(repository, stable, env);
+  if (listed.error) return { error: `the pull requests to ${stable} could not be read (${listed.error})` };
+  if (!push) {
+    const proof = tagProof(repository, listed.rows, tag, ref, stable, git, env);
+    return proof.pr ? { tag, ref, ...proof } : { error: proof.why || `${tag} has no merged release pull request: nobody approved it` };
+  }
+  const pr = listed.rows.find(p => p.merged_at && p.merge_commit_sha === commit);
+  const named = pr && String((pr.head || {}).ref).startsWith('release/') ? pr.head.ref.slice(8) : '';
+  if (!PROD_TAG.test(named)) return { error: `the push of ${commit.slice(0, 7)} to ${stable} is not the merge of a release pull request${pr ? ` (${pr.html_url})` : ''}; commits ${branch} lacks: ${extraCommits(git, `origin/${branch}`, commit)}` };
+  tag = named;
+  const at = tagCommit(git, tag, branch);
+  if (at.error) return at;
+  ref = at.ref;
+  const said = pullProof(repository, pr, tag, ref, stable, git, env);
+  if (!said.by) return { error: said.why };
+  const tree = x => git('rev-parse', '--verify', '--quiet', `${x}^{tree}`).out;
+  if (!tree(commit) || tree(commit) !== tree(ref)) return { error: `the merge ${commit.slice(0, 7)} of ${pr.html_url} is not what ${tag} holds: ${stable} has commits the tag lacks: ${extraCommits(git, ref, commit)}. Bring them to ${branch} and release again` };
+  return { tag, ref, pr, by: said.by };
+}
+// What both production workflows ask before anybody is asked to approve: the Deploy command at the tag takes a stored package, and staging deployed its commit (BR2, BR4,
+// BR6). The checkout is left at the tag. `stable` and `approved` are of #708: what a stop advises. { found, target, tagWorkflow } | { error }.
+function prodPackage({ tag, ref, environment, branch, repository, stable = '', approved = false }, git, env, root) {
+  const fail = why => ({ error: why });
+  if (!git('checkout', '--quiet', '--detach', ref).ok) return fail(`the commit of ${tag} could not be checked out`);
+  let text; try { text = fs.readFileSync(path.join(root, 'docs', 'infra.md'), 'utf8'); } catch { return fail(`docs/infra.md does not exist at ${tag}`); }
+  const infra = readInfra(text);
+  if (infra.error) return fail(infra.error);
+  const target = infra.environments.find(e => same(e.name, environment));
+  if (!target) return fail(`docs/infra.md has no environment "${environment}" at ${tag} (it has: ${infra.environments.map(e => e.name).join(', ')})`);
+  if (!target.command) return fail(`${target.name} declares no deploy command in docs/infra.md at ${tag}`);
+  if (registryProblem(env.AGILE_REGISTRY)) return fail(registryProblem(env.AGILE_REGISTRY));
+  // Today's Cloud accounts row, never the tag's (#66 BR9): the deploy job reads the one of the commit that runs the workflow (AGILE_CLOUD_INFRA).
+  const today = git('show', `origin/${branch}:docs/infra.md`);
+  const cloud = cloudFor(today.ok ? today.out : text, target.name), tagWorkflow = cloud.row && cloud.row.cloud === 'vps' ? 'deploy-vps.yml' : 'deploy.yml';
+  // BR6: what this workflow cannot deploy without building goes by the manual run of the tag workflow, behind the same approval.
+  // #708: that run refuses a tag nobody approved, and the environment accepts the stable branch alone.
+  const byHand = stable && !approved ? `Nothing is built here, and a tag nobody approved has no manual run: run ${env.AGILE_STAGING || 'staging'} (staging.yml) for its commit and start this again, or release a newer version`
+    : `Nothing is built here: to deploy ${tag} anyway, run gh workflow run ${tagWorkflow}${stable ? ` --ref ${stable}` : ''} -f environment=${target.name} -f tag=${tag} (Actions > ${tagWorkflow === 'deploy.yml' ? 'Deploy' : 'Deploy VPS'} > Run workflow)`;
+  const recipe = isRecipe(target.command) ? recipePackage(root, target.command, target.name) : null;
+  if (recipe && (recipe.quiet || recipe.error)) return fail(`${recipe.quiet || recipe.error}. ${byHand}`);
+  const projects = recipe ? recipe.projects : stageProjects(root, target.command), registry = registryOf(env.AGILE_REGISTRY);
+  const badImage = projects.map(imageProblem).find(Boolean);
+  if (badImage) return fail(badImage.replace(/the command did not run$/, 'nothing was deployed'));
+  const swapped = recipe ? { command: target.command } : stageCommand(target.command, root, registry, ref, tag.slice(1));
+  if (swapped.error) return fail(swapped.error);
+  const builds = buildSegment(swapped.command);
+  if (builds) return fail(`the Deploy command of ${target.name} builds on the runner ("${builds.trim()}"), so it would not deploy the package staging had. ${byHand}`);
+  // BR2: the package of the tag's own commit when it is stored, else of its first parent when the tag's commit changes only docs/.
+  const needsZips = /AGILE_ARTIFACTS/.test(target.command);
+  const look = commit => {
+    const missing = projects.map(p => storedImage(registry, p.image, commit)).filter(i => cli('docker', 'AGILE_DOCKER_FAKE', ['manifest', 'inspect', i], env, root).code !== 0);
+    const run = needsZips ? storedPackage(env, commit, root, branch) : null;
+    return { commit, run, missing: [...missing, ...(needsZips && !run ? [`the zips package-${commit} (kept 90 days)`] : [])] };
+  };
+  let found = look(ref);
+  if (found.missing.length) {
+    const parent = git('rev-parse', '--verify', '--quiet', `${ref}^1`);
+    // --no-renames: a file moved from src/ into docs/ is a change of src/.
+    const changed = parent.ok ? git('diff', '--name-only', '--no-renames', '-z', parent.out, ref) : { ok: false };
+    if (!changed.ok) return fail(`the commit of ${tag} (${ref.slice(0, 7)}) has no stored package (missing: ${found.missing.join(', ')}) and no parent to take it from. ${byHand}`);
+    const outside = changed.out.split('\0').filter(f => f && !f.startsWith('docs/'));
+    if (outside.length) return fail(`the commit of ${tag} (${ref.slice(0, 7)}) has no stored package (missing: ${found.missing.join(', ')}) and changes files outside docs/ (${outside.slice(0, 5).join(', ')}${outside.length > 5 ? `, and ${outside.length - 5} more` : ''}), so the package of its parent is not its package. ${byHand}`);
+    found = look(parent.out);
+    if (found.missing.length) return fail(`the package of ${tag} (commit ${found.commit.slice(0, 7)}) is not stored: missing ${found.missing.join(', ')}. ${byHand}`);
+  }
+  const unproven = stagingProof(repository, found.commit, env.AGILE_STAGING || 'staging', branch, env);
+  return unproven ? fail(unproven) : { found, target, tagWorkflow };
+}
+// `node agile-deploy.js prod-resolve`, from a full checkout of the main branch with its tags. Writes the step outputs tag, ref, commit and run-id only when every check
+// passed. With the marker of #708 the approval is the one of the release pull request, proven here; without it, the required reviewer GitHub asks after this job.
+function prodResolve(env = process.env, root = process.cwd()) {
+  const environment = env.AGILE_ENVIRONMENT || '', branch = env.AGILE_BRANCH || 'main', repository = env.GITHUB_REPOSITORY || '';
+  const say = sayIn(env), git = gitIn(root), marker = productionMarker();
+  const fail = why => { console.log(`::error::${why}`); say(`## Not deployed\n\n${why}\n\n${marker ? '' : 'Nobody was asked to approve and '}${environment} is as it was.`); return 1; };
+  if (marker && marker.error) return fail(marker.error);
+  const ok = marker ? approvedTag({ environment, branch, repository, stable: marker.stable }, git, env) : { tag: env.AGILE_TAG || '', ...tagCommit(git, env.AGILE_TAG || '', branch) };
+  if (ok.error) return fail(ok.error);
+  const { tag, ref } = ok, pack = prodPackage({ tag, ref, environment, branch, repository, stable: marker ? marker.stable : '', approved: !!marker }, git, env, root);
+  if (pack.error) return fail(pack.error);
+  const { found, target, tagWorkflow } = pack, rule = marker ? { ok: true } : reviewerRule(repository, target.name, env);
+  if (!rule.ok) return fail(rule.none || `the rules of the GitHub environment ${target.name} could not be read (${rule.error}): a required reviewer is not proven`);
+  if (rule.warning) console.log(`::warning::${rule.warning}`);
+  const last = lastDeployed(repository, target.name, tagWorkflow, env, !!marker), back = last.tag && compareTags(tag, last.tag) < 0;
+  if (last.error) console.log(`::warning::the last deploy to ${target.name} could not be read (${last.error})`);
+  say([`## ${last.error ? 'Deploy' : back ? 'Rollback' : 'Promotion'} of ${tag} to ${target.name}`, '', `- Tag: ${tag} (${ref})`, `- Package: the commit ${found.commit}, the one ${env.AGILE_STAGING || 'staging'} deployed; nothing is built`,
+    `- Last tag deployed to ${target.name}: ${last.error ? `not read (${last.error})` : last.tag || 'none found'}`,
+    ...(back || last.error ? [`- ${back ? 'Database migrations' : 'If this tag is older than the one running, database migrations'} are not undone: only the package goes back`] : []),
+    ...(rule.warning ? [`- Warning: ${rule.warning}`] : []), ...(marker ? [`- Approved by ${ok.by}: ${ok.pr.html_url}`] : []), ...(marker && env.GITHUB_EVENT_NAME !== 'push' ? [`- ${marker.stable} does not move: only the package of ${target.name} changes`] : []),
+    '', marker ? `The deploy to ${target.name} starts now.` : `The deploy waits for the approval of a required reviewer of the GitHub environment ${target.name}.`].join('\n'));
+  stageOutput(env, 'tag', tag); stageOutput(env, 'ref', ref); stageOutput(env, 'commit', found.commit); stageOutput(env, 'run-id', found.run || '');
+  return 0;
+}
+
+// `node agile-deploy.js` (the tag deploy of deploy.yml and deploy-vps.yml), or `stage-deploy` (#685, the deploy job of staging.yml: the commit of AGILE_COMMIT)
+// or `prod-deploy` (#687, the deploy job of production.yml: the stored package of AGILE_COMMIT, with the version of AGILE_TAG).
 async function main() {
   if (process.argv[2] === 'vps-prepare') return vpsPrepare();
   if (process.argv[2] === 'stage-build') return stageBuild();
   if (process.argv[2] === 'board-mark') return boardMark(process.argv.slice(3));
-  const stage = process.argv[2] === 'stage-deploy';
+  if (process.argv[2] === 'prod-propose') return prodPropose();
+  if (process.argv[2] === 'prod-resolve') return prodResolve();
+  const prod = process.argv[2] === 'prod-deploy', stage = prod || process.argv[2] === 'stage-deploy';   // prod: a stage deploy with the tag's version
   const root = process.cwd();
   const environment = process.env.AGILE_ENVIRONMENT || '', commit = process.env.AGILE_COMMIT || '';
-  const tag = stage ? `sha-${commit}` : process.env.AGILE_TAG || '';
+  const tag = stage && !prod ? `sha-${commit}` : process.env.AGILE_TAG || '';
   const manual = process.env.GITHUB_EVENT_NAME === 'workflow_dispatch';
   const summary = [];
   const finish = (ok, line, detail = []) => {
@@ -4399,8 +5232,9 @@ async function main() {
     if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${text}\n`);
     return ok ? 0 : 1;
   };
-  const stop = (why, detail) => { console.log(`::error::${why}`); return finish(false, why, stage ? ['', STAGE_RERUN] : detail); };
+  const stop = (why, detail) => { console.log(`::error::${why}`); return finish(false, why, stage ? ['', prod ? PROD_RERUN : STAGE_RERUN] : detail); };
   if (stage && !/^[0-9a-f]{40}$/.test(commit)) return stop(`"${commit}" is not a full commit id (AGILE_COMMIT)`);
+  if (prod && !PROD_TAG.test(tag)) return stop(`"${tag}" is not a tag like v0.3.0`);
   if (!stage && !/^v\d+\.\d+\.\d+\S*$/.test(tag)) return stop(`"${tag}" is not a tag like v0.3.0`);
   let text;
   try { text = fs.readFileSync(path.join(root, 'docs', 'infra.md'), 'utf8'); } catch { return stop(`docs/infra.md does not exist at ${tag}`); }
@@ -4409,9 +5243,17 @@ async function main() {
   const target = infra.environments.find(e => e.name.toLowerCase() === environment.toLowerCase());
   if (!target) return stop(`docs/infra.md has no environment "${environment}" (it has: ${infra.environments.map(e => e.name).join(', ')})`);
   if (/^local$/i.test(target.name)) return stop('local is not deployed by the pipeline: it is the machine of the developer');
-  // Aspire staging (part 2 of #685): an Aspire compose row deploys the stored images: one Deploy__Image__<resource> per project resource of the AppHost (BR3), checked before any
-  // command (BR7); an `aca` row and an AppHost without the image helper deploy nothing, a green step (BR4).
-  let recipeImages = null;
+  // #708 BR11: with the marker, a tag reaches production by this path only when its own release pull request was merged. Proven with git: this job has no token.
+  const marker = !stage && /^prod/i.test(target.name) ? productionMarker() : null;
+  if (marker && marker.error) return stop(`${marker.error}; nothing ran`);
+  if (marker) {
+    const git = gitIn(root), head = git('rev-parse', 'HEAD');
+    if (!head.ok || !stableMerges(git, head.out, marker.stable).length) return stop(`${tag} has no merged release pull request in ${marker.stable}, and ${target.name} only takes an approved tag: gh workflow run production.yml -f tag=${tag} opens it. An approved tag is redeployed with gh workflow run production.yml --ref ${marker.stable} -f tag=${tag}; nothing ran`);
+  }
+  // Aspire staging (parts 2 and 3 of #685): an Aspire row deploys the stored images: one Deploy__Image__<resource> per project resource of the AppHost (BR3), checked before any
+  // command (BR7); an AppHost without the image helper deploys nothing, a green step (BR4, BR6). An `aca` row's value has no registry: the AppHost puts the environment's
+  // ACR in front, and the images are imported there before the command (BR3-BR5 of part 3).
+  let recipeImages = null, acaPackage = null;
   if (stage && target.command && isRecipe(target.command)) {
     const quiet = why => {
       const said = `## Nothing deployed\n\n${why}: this run deployed nothing.`;
@@ -4420,14 +5262,16 @@ async function main() {
       return 0;
     };
     const recipe = recipePackage(root, target.command, target.name);
+    if (recipe.quiet && prod) return stop(`${recipe.quiet}; the command did not run`);
     if (recipe.quiet) return quiet(recipe.quiet);
     if (recipe.error) return stop(`${recipe.error}; the command did not run`);
     if (registryProblem(process.env.AGILE_REGISTRY)) return stop(`${registryProblem(process.env.AGILE_REGISTRY)}; the command did not run`);
-    recipeImages = Object.fromEntries(recipe.projects.map(p => [imageVariable(p.resource), storedImage(registryOf(process.env.AGILE_REGISTRY), p.image, commit)]));
+    recipeImages = Object.fromEntries(recipe.projects.map(p => [imageVariable(p.resource), recipe.aca ? `${p.image}:sha-${commit}` : storedImage(registryOf(process.env.AGILE_REGISTRY), p.image, commit)]));
+    if (recipe.aca) acaPackage = { ...recipe.aca, projects: recipe.projects };
   }
   // Review #685 finding 1: the concurrency group only queues deploys; a push run (or its rerun) whose commit is no longer the head of the main branch
   // deploys nothing, so an older merge never lands over a newer one. A manual run deploys the commit it names. An unreadable head goes on, with a warning.
-  if (stage && !manual && process.env.AGILE_BRANCH) {
+  if (stage && !prod && !manual && process.env.AGILE_BRANCH) {
     const remote = spawnSync('git', ['ls-remote', 'origin', `refs/heads/${process.env.AGILE_BRANCH}`], { cwd: root, encoding: 'utf8', timeout: 60 * 1000 });
     const headNow = remote.status === 0 ? (remote.stdout.trim().split(/\s+/)[0] || '') : '';
     if (!/^[0-9a-f]{40}$/.test(headNow)) console.log(`::warning::the head of ${process.env.AGILE_BRANCH} could not be read (git ls-remote): deploying ${commit.slice(0, 7)} as asked`);
@@ -4450,20 +5294,21 @@ async function main() {
   if (onVps && process.env.AGILE_VPS_PIPELINE !== '1') return stop(`${target.name} is a vps environment: it deploys through .github/workflows/deploy-vps.yml (the key is the secret VPS_SSH_KEY of the GitHub environment ${target.name}) or from the owner's machine (/agile:publish ${target.name}); nothing ran`);
   // BR4: every secret the deploy needs is set, by name; a value is never printed.
   const unset = target.secrets.filter(v => !process.env[v]);
-  if (unset.length) return stop(`the secret${unset.length > 1 ? 's' : ''} ${unset.join(', ')} ${unset.length > 1 ? 'are' : 'is'} not set for the GitHub environment ${target.name}: add ${unset.length > 1 ? 'them' : 'it'} to the environment's secrets, make sure .github/workflows/deploy.yml passes ${unset.length > 1 ? 'them' : 'it'} (secrets.<name>), then run again; the command did not run`);
+  if (unset.length) return stop(`the secret${unset.length > 1 ? 's' : ''} ${unset.join(', ')} ${unset.length > 1 ? 'are' : 'is'} not set for the GitHub environment ${target.name}: add ${unset.length > 1 ? 'them' : 'it'} to the environment's secrets, make sure .github/workflows/${prod ? 'production.yml' : 'deploy.yml'} passes ${unset.length > 1 ? 'them' : 'it'} (secrets.<name>), then run again; the command did not run`);
 
   // BR9 (#66): the Cloud accounts row is read from the commit that holds the workflow (AGILE_CLOUD_INFRA), never from the tag, so a rollback to a tag
   // older than this section is still checked against today's row. An Azure, AWS or GCP row must match the login the workflow made (azure/login,
   // configure-aws-credentials, google-github-actions/auth); this catches a misconfiguration, the protection rule of the GitHub environment is the boundary.
   // A missing row or another cloud is not checked here.
-  let base = process.env;
+  // Part 3 of #685, T1 (review): on an aca stage the run's token is only the import's argument, so the cloud's environment (every az call, the command) is built without it.
+  let base = acaPackage ? withoutToken(process.env) : process.env;
   if (cloud.error) return stop(cloud.error);
   if (cloud.row) { const bad = cloudRowProblem(cloud.row); if (bad) return stop(bad); }
   const aca = acaProblem(root, target.command, target.name, cloud.row);   // #67 BR8
   if (aca) return stop(aca);
   if (cloud.row) {
     if (CHECKED.includes(cloud.row.cloud)) {
-      const row = cloud.row, who = row.client || 'the client', acct = cloudAccount(row, process.env, 'pipeline');
+      const row = cloud.row, who = row.client || 'the client', acct = cloudAccount(row, base, 'pipeline');
       if (!acct.checked.ok) return stop(acct.message(false).stop);
       base = acct.env;
       const a = acct.checked.active;
@@ -4494,16 +5339,17 @@ async function main() {
   const env = { ...base, ...domain.env, AGILE_ENVIRONMENT: target.name, AGILE_VERSION: tag.replace(/^v/, ''), AGILE_TAG: tag };
   // A vps row: the Docker client lands on this VPS and nowhere else (the ssh config vps-prepare wrote carries the key and the known host).
   if (onVps) { for (const k of Object.keys(env)) if (/^(docker_(host|context|tls_verify|tls|cert_path)|data_dir|app_uid)$/i.test(k)) delete env[k]; env.DOCKER_HOST = `ssh://${cloud.row.account}`; }
-  if (stage) { delete env.AGILE_TAG; env.AGILE_COMMIT = commit; }
+  if (stage) { if (!prod) delete env.AGILE_TAG; env.AGILE_COMMIT = commit; }
   // Aspire staging (part 2 of #685), BR3: the AppHost swaps each project for its stored image (the helper of profiles/sections/deploy-aspire.md), so `aspire deploy` builds none.
-  // T2: the run's token is for `gh run download` (this script's own process.env); `aspire deploy` builds the AppHost's code and never needs it.
-  if (recipeImages) { Object.assign(env, recipeImages); for (const k of Object.keys(env)) if (/^(gh|github)_token$/i.test(k)) delete env[k]; }
+  // T2: the run's token is for `gh run download` (this script's own process.env) and, on an `aca` row, the import's argument (part 3, BR7); `aspire deploy` builds the
+  // AppHost's code and never needs it.
+  if (recipeImages) { Object.assign(env, recipeImages); for (const k of Object.keys(env)) if (TOKEN_NAME.test(k)) delete env[k]; }
   // #685 BR4: staging's package is the stored one: the zips of the run that built it, never a rebuild.
   const artifacts = stage ? path.join(root, 'artifacts', 'stage', commit) : path.join(root, 'artifacts', 'publish', tag);
   env.AGILE_ARTIFACTS = artifacts;
   let command = target.command;
   if (stage) {
-    const swapped = stageCommand(target.command, root, registryOf(process.env.AGILE_REGISTRY), commit, tag);
+    const swapped = stageCommand(target.command, root, registryOf(process.env.AGILE_REGISTRY), commit, env.AGILE_VERSION);
     if (swapped.error) return stop(`${swapped.error}; the command did not run`);
     if (swapped.command !== target.command && registryProblem(process.env.AGILE_REGISTRY)) return stop(`${registryProblem(process.env.AGILE_REGISTRY)}; the command did not run`);
     command = swapped.command;
@@ -4527,6 +5373,28 @@ async function main() {
     const built = rebuild(tag, root);
     if (built.error) return stop(`the package of ${tag} could not be rebuilt: ${built.error}; the command did not run`);
   }
+  // #77 BR3-BR6: an `aca` environment's budget is written after the deploy command whatever its exit code (a deploy that failed halfway may have created the group),
+  // with the login the workflow made; a failed write is said after the deploy's own result and fails the step. Returns the `; budget not written` tail or ''.
+  const acaBudget = () => {
+    if (!(isRecipe(target.command) && cloud.row && deployTarget(root, target.command, target.name).target === 'aca')) return '';
+    const b = budgetOf(cloud.row);
+    if (b.none) { summary.push('', `${budgetPlanLine(cloud.row)}.`); return ''; }
+    const wrote = writeBudget(cloud.row, b.amount, base);
+    console.log(wrote.ok ? wrote.line : `Budget ${BUDGET} not written: ${wrote.reason}`);
+    if (wrote.ok) { summary.push('', `${wrote.line}.`); return ''; }
+    return `; budget not written: ${wrote.reason}`;
+  };
+  // Part 3 of #685, T1 (review): the checkout persisted the run's token in .git/config; nothing after the head check needs it, and the command builds and runs the
+  // project's code, so it is removed before the command (fail open: a checkout without it answers 5).
+  if (stage) spawnSync('git', ['config', '--local', '--unset-all', 'http.https://github.com/.extraheader'], { cwd: root, encoding: 'utf8' });
+  // Part 3 of #685 (aca), BR3-BR4: the images of the commit go from GHCR into the environment's ACR before the command; the first deploy provisions that ACR first.
+  if (acaPackage) {
+    const mask = s => target.secrets.reduce((t, v) => (process.env[v] ? t.split(process.env[v]).join('***') : t), s);
+    const into = acaImport(acaPackage, { row: cloud.row, base, runEnv, root, command: target.command, commit, registry: registryOf(process.env.AGILE_REGISTRY), mask });
+    // Review: a provisioning that ran (or a group that exists) has a billable ACR, so a failed import still gets the budget (#77 BR3).
+    if (into.error) return stop(`${into.error}; the command did not run${acaBudget()}`);
+    for (const line of into.lines) { console.log(line); summary.push('', `${line}.`); }
+  }
   console.log(`Deploying ${tag} to ${target.name}: ${command}`);
   const started = Date.now();
   const ran = spawnSync(command, { cwd: root, env: runEnv, shell: true, encoding: 'utf8', maxBuffer: 512 * 1024 * 1024, timeout: 30 * 60 * 1000 });
@@ -4535,21 +5403,15 @@ async function main() {
   console.log(output);
   const rollback = `/agile:publish ${target.name} v<the version recorded for ${target.name} in docs/infra.md> locally, or run this workflow by hand with that tag`;
   const code = ran.error ? 127 : ran.status;
-  // #77 BR3-BR6: an `aca` environment's budget is written after the deploy command whatever its exit code (a deploy that failed halfway may have created the group),
-  // with the login the workflow made; a failed write is said after the deploy's own result and fails the step.
-  let budgetFail = '';
-  if (isRecipe(target.command) && cloud.row && deployTarget(root, target.command, target.name).target === 'aca') {
-    const b = budgetOf(cloud.row);
-    if (b.none) summary.push('', `${budgetPlanLine(cloud.row)}.`);
-    else {
-      const wrote = writeBudget(cloud.row, b.amount, base);
-      console.log(wrote.ok ? wrote.line : `Budget ${BUDGET} not written: ${wrote.reason}`);
-      if (wrote.ok) summary.push('', `${wrote.line}.`); else budgetFail = `; budget not written: ${wrote.reason}`;
-    }
-  }
+  const budgetFail = acaBudget();
   let domainFail = '', domainPending = '', after = { lines: [], bound: false };   // #76, set after the command
   const failedDeploy = why => (budgetFail || domainFail ? `deploy failed (${why})${budgetFail}${domainFail ? `; ${domainFail}` : ''}` : why);   // BR6: `deploy failed; budget not written: <reason>`
-  if (code !== 0) return stop(failedDeploy(`the deploy command exited ${code}${ran.error ? ` (${ran.error.code || ran.error.message})` : ''}`),['', `Nothing was rolled back. To go back: ${rollback}.`]);
+  if (code !== 0) {
+    // #707: the summary follows the failure in the log and in the step summary, for a stage too (its detail is the rerun line).
+    const hint = aca76 ? skuHint(output, cloud.row) : null;
+    if (hint) summary.unshift('', `${hint}.`);
+    return stop(failedDeploy(`the deploy command exited ${code}${ran.error ? ` (${ran.error.code || ran.error.message})` : ''}`),['', `Nothing was rolled back. To go back: ${rollback}.`]);
+  }
   // #76 BR5-BR7: after a command that exited 0 the certificate is issued and bound; a pending one is no failure, a refused one fails the run (the deploy is never undone).
   if (aca76 && code === 0) {
     after = await domainAfter(cloud.row, base, domain);
@@ -4560,15 +5422,17 @@ async function main() {
     const chosen = domainCheckUrl(target.checkUrl, domain, after, after.fqdn);
     if (chosen.line) { console.log(chosen.line); summary.push('', `${chosen.line}.`); }
     // A tag deploy of a vps row wants its version in the answer; staging's commit is not a version the app prints (#685 BR8: the 200 is enough).
-    const named = onVps && !stage;
+    // Production (#687, BR7) always wants the version of the tag: the approval was for that version.
+    const named = prod || (onVps && !stage);
     const check = await pollCheck(chosen.url, Number(process.env.AGILE_CHECK_SECONDS) || 60, named ? tag.replace(/^v/, '') : null);
-    if (!check.ok) return stop(failedDeploy(`the deploy command exited 0 but ${chosen.url} never answered 200${named ? ` naming ${tag.replace(/^v/, '')}` : ''} in ${check.seconds} s (last: ${check.last})${named ? '; on a vps environment the Check URL must show the version' : ''}`),['', `Nothing was rolled back. To go back: ${rollback}.`]);
+    if (!check.ok) return stop(failedDeploy(`the deploy command exited 0 but ${chosen.url} never answered 200${named ? ` naming ${tag.replace(/^v/, '')}` : ''} in ${check.seconds} s (last: ${check.last})${named ? `; ${prod ? 'in production' : 'on a vps environment'} the Check URL must show the version` : ''}`),['', `Nothing was rolled back. To go back: ${rollback}.`]);
     summary.push('', `Check: ${chosen.url} answered 200${named ? ` naming ${tag.replace(/^v/, '')}` : ''} in ${check.seconds} s.`);
   }
   // #688 (trap T2): `deployed=true` only here, after the command and the Check URL: the board step of the workflow runs on it, never on a run that deployed nothing.
   const deployed = () => { if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, 'deployed=true\n'); };
-  if (stage) { deployed(); return finish(true, `${commit.slice(0, 7)} deployed to ${target.name}`, ['', `It took ${Math.round((Date.now() - started) / 1000)} s; the images are ${tag} in the registry.`]); }
+  if (stage && !prod) { deployed(); return finish(true, `${commit.slice(0, 7)} deployed to ${target.name}`, ['', `It took ${Math.round((Date.now() - started) / 1000)} s; the images are ${tag} in the registry.`]); }
   if (budgetFail || domainFail) return stop(`deploy ok${budgetFail}${domainFail ? `; ${domainFail}` : ''}`, ['', `${tag} is deployed to ${target.name}; nothing was rolled back. Fix the cause and run the deploy again${budgetFail ? ' (the budget can also be written by hand)' : ''}.`]);
+  if (prod) { deployed(); return finish(true, domainPending ? `deploy ok; ${domainPending}` : `${tag} deployed to ${target.name}`, ['', `It took ${Math.round((Date.now() - started) / 1000)} s; the package is the one of ${commit}.`, 'The Version (deployed on) cell of docs/infra.md is not written by this workflow: the runs of Production say what is deployed.']); }
   // BR8: the pipeline commits nothing; the owner records the version with a local /agile:publish.
   deployed();
   return finish(true, domainPending ? `deploy ok; ${domainPending}` : `${tag} deployed to ${target.name}`, ['', `It took ${Math.round((Date.now() - started) / 1000)} s.`, `Record it: the Version (deployed on) cell of ${target.name} in docs/infra.md is written only by a local /agile:publish${onVps ? ` (${target.name} --pipeline writes it after this run)` : ''}.`]);
@@ -4714,7 +5578,7 @@ function boardMark(argv) {
 }
 
 // #100: the helpers scripts/restore-drill.js shares (the plugin's own file; the pipeline's main() never calls it).
-module.exports = { boardLineOf, boardMark, stageBuild, stageCommand, stageProjects, imageOf, STAGE_ACA, STAGE_NO_CODE, apphostProjects, apphostHasImageCode, recipePackage, imageVariable, withoutComments, vpsPrepare, namesVersion, pollCheck, vpsAccount, dnsAsk, az, cli, azBusy, azReason, listGroup, groupLive, took, sub, inGroup, waitPause, clock, sleep, json, apphostHasDomainCode, domainOf, certificateNameOf, domainBefore, domainAfter, domainCheckUrl, domainTarget, readSpend, readCapacity, parkEnvironment, resumeEnvironment, startParked, reparkEnvironment, readSchedule, scheduleProblem, cronProblem, timezoneProblem, SCHEDULE_ACTIONS, pollCheck, PARKED, MIN_TAG, readInfra, deployTarget, acaProblem, budgetOf, budgetPlanLine, leftoverBudget, writeBudget, ignoredNote, groupProblem, BUDGET, aspireSdkVersion, isRecipe, cloudFor, cloudRowProblem, ignoredCells, azureEnv, azureCheck, azureMessage, awsEnv, awsCheck, gcpEnv, gcpCheck, CHECKED, cloudAccount, notChecked, parseConfigJson };
+module.exports = { productionMarker, ghRead, reviewerRule, compareTags, boardLineOf, boardMark, stageBuild, stageCommand, stageProjects, imageOf, STAGE_NO_CODE, apphostProjects, apphostHasImageCode, recipePackage, imageVariable, withoutComments, vpsPrepare, namesVersion, pollCheck, vpsAccount, dnsAsk, az, cli, azBusy, azReason, listGroup, groupLive, took, sub, inGroup, waitPause, clock, sleep, json, apphostHasDomainCode, domainOf, certificateNameOf, domainBefore, domainAfter, domainCheckUrl, domainTarget, readSpend, readCapacity, skuHint, parkEnvironment, resumeEnvironment, startParked, reparkEnvironment, readSchedule, scheduleProblem, cronProblem, timezoneProblem, SCHEDULE_ACTIONS, pollCheck, PARKED, MIN_TAG, readInfra, deployTarget, acaProblem, budgetOf, budgetPlanLine, leftoverBudget, writeBudget, ignoredNote, groupProblem, BUDGET, aspireSdkVersion, isRecipe, cloudFor, cloudRowProblem, ignoredCells, azureEnv, azureCheck, azureMessage, awsEnv, awsCheck, gcpEnv, gcpCheck, CHECKED, cloudAccount, notChecked, parseConfigJson };
 if (require.main === module) main().then(code => { process.exitCode = code; });
 },
 "scripts/restore-drill.js": function (module, exports, require, __dirname, __filename) {
@@ -5234,6 +6098,397 @@ function alive(pid) {
 }
 
 module.exports = { alive };
+},
+"scripts/publish-promote.js": function (module, exports, require, __dirname, __filename) {
+'use strict';
+// #709: an installed app's approved pre-release passes to the stable channel, and a stable release rolls back, through .github/workflows/stable.yml.
+//   stable [<tag>]   the owner's machine (/agile:publish): dispatches stable.yml for the newest beta/* (or the tag named), reports the run and the merges left out (BR2)
+//   stable-resolve   the job `resolve`, before anybody is asked: the tag (AGILE_STABLE_TAG), the reviewer, the beta or the stable release, the version, the
+//                    workflow files; writes `plan=<json>` to GITHUB_OUTPUT, which the job `publish` gets as AGILE_STABLE_PLAN (BR3 to BR6, BR12 to BR14)
+//   stable-publish   the job `publish`, after the approval: downloads the assets, checks each sha256 against the plan, repacks or attaches them, tags the
+//                    commit, creates the Release, attaches the feed last, commits the notes and moves the stable branch (BR7, BR9, BR11, BR12, BR13, BR15)
+// Required by scripts/publish.js, which passes its helpers to create(); the release bundle (scripts/release-bundle.js) carries this file with it.
+const fs = require('fs'), path = require('path'), crypto = require('crypto');
+
+const STABLE_WORKFLOW = '.github/workflows/stable.yml';
+const TAG = /^(beta\/|v)(\d+\.\d+\.\d+)$/;
+const BOT = 'github-actions[bot]';
+const ENVIRONMENT = 'production';
+const VPK_ADDED = name => /^(Squirrel\.exe|sq\.version)$/i.test(name) || /_ExecutionStub\.exe$/i.test(name);
+const NO_OTHER_PATH = ['package', 'release', 'ci', 'ci-run'];
+const PRIVATE_LINE = 'a private repository has that setting only on GitHub Enterprise: agile-canary#710';
+const RERUN = 'Actions > Stable > Run workflow with the same tag (a new approval)';
+
+const parse = v => v.split('.').map(Number);
+const cmp = (a, b) => { const x = parse(a), y = parse(b); for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] < y[i] ? -1 : 1; return 0; };
+const clip = s => JSON.stringify(String(s).slice(0, 60));
+const sha256 = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+const findFile = (dir, name) => {
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const f = path.join(dir, e.name);
+    if (e.isFile() && e.name.toLowerCase() === name.toLowerCase()) return f;
+    if (e.isDirectory()) { const got = findFile(f, name); if (got) return got; }
+  }
+  return null;
+};
+
+function create(c) {
+  const { project, git, gh, dotnet } = c;
+  const short = s => String(s || '').slice(0, 8);
+  const ghRead = url => c.pipelineScript.ghRead(url);
+  const lines = r => r.out.split('\n').filter(Boolean);
+  const stableTags = () => git('tag', '-l', 'v*').stdout.split('\n').map(t => (/^v(\d+\.\d+\.\d+)$/.exec(t.trim()) || [])[1]).filter(Boolean).sort(cmp);
+  const commitOf = ref => { const r = git('rev-parse', '--verify', '--quiet', `${ref}^{commit}`); return r.code === 0 ? r.stdout : null; };
+  const exists = () => fs.existsSync(path.join(project, STABLE_WORKFLOW));
+
+  // BR10: with stable.yml, the stable release goes only through it.
+  function refusal(mode) {
+    if (!NO_OTHER_PATH.includes(mode) || !exists()) return null;
+    return `${STABLE_WORKFLOW} publishes the stable release of this app after the approval of the environment ${ENVIRONMENT}: run /agile:publish, which starts it for the newest beta; publish.js ${mode} (and /agile:publish --local) never publishes it here. Nothing was committed or tagged`;
+  }
+
+  // What the app publishes: Velopack (a GitHub source in this repository), zips (no update source) or the executables of a windows-rust app.
+  function appOf(slug) {
+    const profile = c.profileName();
+    if (profile === 'windows-rust') {
+      const name = (/^\[package\][^[]*?^name\s*=\s*"([^"]+)"/m.exec(c.read(path.join(project, 'Cargo.toml')) || '') || [])[1];
+      return name ? { kind: 'cargo', updater: false } : { stop: 'Cargo.toml has no [package] name: the executables cannot be named' };
+    }
+    if (profile !== 'desktop') return { stop: `stable.yml is for an installed app (desktop, windows-rust); this project's profile is ${profile || 'not named in CLAUDE.md'}` };
+    const found = c.updateSource();
+    if (found.bad) return { stop: found.bad };
+    if (!found.source) return { kind: 'zips', updater: false };
+    if (found.kind === 'github' && found.slug.toLowerCase() === slug) return { kind: 'velopack', updater: true };
+    if (found.kind === 'github') return { stop: `the Update source is ${found.source}, another repository: its stable release is agile-canary#710` };
+    return { stop: `the Update source is ${found.source}: the stable release stays at /agile:publish --local` };
+  }
+
+  // BR5: the rule required_reviewers of the environment production; none stops, a failed read stops too (the run never goes on unreviewed).
+  function reviewer(slug, warnings) {
+    const rule = c.pipelineScript.reviewerRule(slug, ENVIRONMENT);
+    if (rule.error) return `the GitHub environment ${ENVIRONMENT} of ${slug} could not be read (${rule.error}): nothing was published`;
+    if (rule.none) {
+      const about = ghRead(`repos/${slug}`), priv = !about.json || about.json.private !== false;
+      return `the GitHub environment ${ENVIRONMENT} of ${slug} ${/does not exist/.test(rule.none) ? 'does not exist' : 'has no required reviewer'}: add at least one under Settings > Environments > ${ENVIRONMENT} > Required reviewers; nobody would approve the stable release${priv ? `; ${PRIVATE_LINE}` : ''}`;
+    }
+    if (rule.warning) warnings.push(rule.warning);
+    return null;
+  }
+
+  // BR6: GitHub refuses a tag the run's token makes at a commit whose workflow file differs from the default branch's file of the same path (measured, 403).
+  // A file only the default branch has is no difference; a file only the commit has is one.
+  function workflowGuard(slug, sha, tag) {
+    const about = ghRead(`repos/${slug}`), branch = (about.json && about.json.default_branch) || c.mainBranch();
+    const files = git('ls-tree', '-r', '--name-only', sha, '--', '.github/workflows').stdout.split('\n').filter(Boolean);
+    const differ = files.filter(f => { const a = git('rev-parse', `${sha}:${f}`), b = git('rev-parse', `origin/${branch}:${f}`); return b.code !== 0 || a.stdout !== b.stdout; });
+    if (!differ.length) return null;
+    const line = `git push origin ${sha}:refs/tags/${tag}`;
+    return { stop: `${differ.join(', ')} of ${short(sha)} differ${differ.length === 1 ? 's' : ''} from the file${differ.length === 1 ? '' : 's'} of ${branch}: GitHub refuses the tag ${tag} that this run's token would make there. Create it yourself, then run stable.yml again with the same tag (the next run accepts it): ${line}`, rerun: [line] };
+  }
+
+  // The digest GitHub keeps for each asset, as `sha256:<hex>`; an asset with none cannot be proven the same later.
+  const digestsOf = (release, tag) => {
+    const out = [], bad = [];
+    for (const a of release.assets || []) { const m = /^sha256:([0-9a-f]{64})$/.exec(a.digest || ''); if (m) out.push({ name: a.name, sha256: m[1] }); else bad.push(a.name); }
+    return bad.length ? { stop: `${tag}: GitHub gives no sha256 for ${bad.join(', ')}, so the files cannot be proven the same after the approval` } : { assets: out };
+  };
+
+  function resolve() {
+    const out = { ok: true, mode: 'stable-resolve' }, warnings = [];
+    const finish = payload => {
+      const p = { ...out, ...payload, ...(warnings.length ? { warnings } : {}) };
+      const head = p.ok ? `## Stable: ${p.kind === 'rollback' ? `roll back to v${p.target}` : `promote ${p.tag}`} as v${p.version}` : '## Stable stopped before the approval';
+      c.appendRunner('GITHUB_STEP_SUMMARY', `${[head, '', ...(p.ok ? p.lines.map(l => `- ${l}`) : (p.stop || []).map(s => `- ${s}`)), ...warnings.map(w => `- Warning: ${w}`)].join('\n')}\n`);
+      if (p.ok) c.appendRunner('GITHUB_OUTPUT', `plan=${JSON.stringify(p.plan)}\n`);
+      return c.printReport(p);
+    };
+    const stopped = (why, extra = {}) => finish({ ok: false, stop: [why], note: 'nothing was asked or published', ...extra });
+    // BR1, T4: the tag is checked first, before any command; it reached this step only through env.
+    const tag = process.env.AGILE_STABLE_TAG || '', m = TAG.exec(tag);
+    if (!m) return stopped(`the tag ${clip(tag)} is not beta/<x.y.z> (promote that pre-release) or v<x.y.z> (roll back to that stable release): nothing was read`);
+    const kind = m[1] === 'beta/' ? 'promote' : 'rollback', named = m[2];
+    const slug = (process.env.GITHUB_REPOSITORY || c.originSlugOf() || '').toLowerCase();
+    if (!/^[\w.-]+\/[\w.-]+$/.test(slug)) return stopped('origin is not a GitHub repository: there is no release to read');
+    const app = appOf(slug);
+    if (app.stop) return stopped(app.stop);
+    const noReviewer = reviewer(slug, warnings);
+    if (noReviewer) return stopped(noReviewer);
+    const fetched = git('fetch', 'origin', '--tags', '--force', '--quiet');
+    if (fetched.code !== 0) return stopped(`git fetch origin failed: ${lines(fetched)[0] || 'no answer'}`);
+    const main = c.mainBranch();
+    const found = ghRead(`repos/${slug}/releases/tags/${tag}`);
+    if (found.error) return stopped(found.missing ? `${tag} is no release of ${slug}` : `the release ${tag} of ${slug} could not be read: ${found.error}`);
+    const release = found.json;
+    const sha = commitOf(tag);
+    if (!sha) return stopped(`the tag ${tag} is not in this checkout (git fetch --tags): its commit cannot be read`);
+    const tags = stableTags(), newest = tags[tags.length - 1] || null;
+
+    if (kind === 'promote') {
+      // BR3: a published pre-release, at a commit of the main branch, from a successful prerelease.yml run of a push there, every asset the run's upload.
+      if (release.draft || !release.prerelease) return stopped(`${tag} is not a pre-release of ${slug}: only a pre-release published by prerelease.yml passes to the stable channel`);
+      if (git('merge-base', '--is-ancestor', sha, `origin/${main}`).code !== 0) return stopped(`the commit ${short(sha)} of ${tag} is not on the main branch ${main}: only a merge there passes to the stable channel`);
+      const listed = ghRead(`repos/${slug}/actions/workflows/prerelease.yml/runs?head_sha=${sha}&per_page=100`);
+      if (listed.error && !listed.missing) return stopped(`the runs of prerelease.yml on ${slug} could not be read: ${listed.error}`);
+      const runs = ((listed.json || {}).workflow_runs || []).filter(r => r.head_sha === sha && r.event === 'push' && r.head_branch === main && r.conclusion === 'success');
+      if (!runs.length) return stopped(`no successful run of prerelease.yml from a push to ${main} at ${short(sha)}: ${tag} was not published by the pipeline`);
+      const assets = release.assets || [];
+      if (!assets.length) return stopped(`${tag} has no files`);
+      for (const a of assets) {
+        const by = (a.uploader || {}).login || 'nobody';
+        if (by !== BOT) return stopped(`${tag}: the asset ${a.name} was uploaded by ${by}, not by ${BOT}: only the files prerelease.yml attached pass to the stable channel`);
+        const at = Date.parse(a.updated_at || '');
+        if (!runs.some(r => at >= Date.parse(r.run_started_at) && at <= Date.parse(r.updated_at))) return stopped(`${tag}: the asset ${a.name} was uploaded at ${a.updated_at}, outside the run of prerelease.yml at ${short(sha)}: it was replaced after the run`);
+      }
+      // BR4: higher than every stable tag; v<version> free, or already at this commit with no release (the tag BR6 asks the owner to push).
+      const version = named, vTag = `v${version}`;
+      const at = commitOf(vTag);
+      if (at && at !== sha) return stopped(`the tag ${vTag} already exists at ${short(at)}, not at the commit ${short(sha)} of ${tag}`);
+      const rel = ghRead(`repos/${slug}/releases/tags/${vTag}`);
+      if (rel.json) return stopped(`${vTag} already has a release on ${slug}: nothing to publish`);
+      const others = tags.filter(t => t !== version), top = others[others.length - 1];
+      if (top && cmp(version, top) <= 0) return stopped(`${version} is not higher than the newest stable tag v${top}: a stable version only goes up (the next <Version> comes from /agile:ship)`);
+      if (!at) { const g = workflowGuard(slug, sha, vTag); if (g) return stopped(g.stop, { rerun: g.rerun }); }
+      const d = digestsOf(release, tag);
+      if (d.stop) return stopped(d.stop);
+      const plan = { kind, tag, version, commit: sha, source: tag, app: app.kind, updater: app.updater, assets: d.assets, previous: top ? `v${top}` : null, slug, tagExists: !!at };
+      const left = git('log', '--merges', '--first-parent', '--format=%s', `${sha}..origin/${main}`).stdout.split('\n').filter(Boolean);
+      return finish({ kind, tag, version, commit: sha, app: app.kind, plan, lines: [`files of ${tag} (${d.assets.length}), commit ${short(sha)}, as v${version}`, `waits for the approval of the environment ${ENVIRONMENT}`, ...(left.length ? [`merges after the beta stay out: ${left.join('; ')}`] : [])] });
+    }
+
+    // BR14: a stable release lower than the newest, with its files.
+    if (release.draft || release.prerelease) return stopped(`${tag} is not a stable release of ${slug}: a rollback goes to a published stable release`);
+    if (!newest || cmp(named, newest) >= 0) return stopped(`${tag} is not lower than the newest stable release${newest ? ` v${newest}` : ''}: a rollback goes to an older one`);
+    if (!(release.assets || []).length) return stopped(`${tag} has no files attached: nothing to roll back to`);
+    if (!app.updater) {
+      // BR13: no updater: the older release becomes Latest again and the newer ones pre-releases; nothing is built or tagged.
+      const newer = tags.filter(t => cmp(t, named) > 0).map(t => `v${t}`);
+      const plan = { kind, tag, version: named, target: named, commit: sha, app: app.kind, updater: false, newer, slug };
+      return finish({ kind, tag, version: named, target: named, commit: sha, app: app.kind, plan, lines: [`${tag} becomes Latest again; ${newer.join(', ')} become pre-releases`, 'nothing is built or tagged', `waits for the approval of the environment ${ENVIRONMENT}`] });
+    }
+    // BR12: with an updater the files of the older version go out as the newest stable plus one patch, the tag at the older version's commit.
+    const [x, y, z] = parse(newest), version = `${x}.${y}.${z + 1}`, vTag = `v${version}`;
+    const at = commitOf(vTag);
+    if (at && at !== sha) return stopped(`the tag ${vTag} already exists at ${short(at)}, not at the commit ${short(sha)} of ${tag}`);
+    if (ghRead(`repos/${slug}/releases/tags/${vTag}`).json) return stopped(`${vTag} already has a release on ${slug}`);
+    if (!at) { const g = workflowGuard(slug, sha, vTag); if (g) return stopped(g.stop, { rerun: g.rerun }); }
+    const d = digestsOf(release, tag);
+    if (d.stop) return stopped(d.stop);
+    const plan = { kind, tag, version, target: named, commit: sha, source: tag, app: app.kind, updater: true, assets: d.assets, previous: `v${newest}`, slug, tagExists: !!at };
+    return finish({ kind, tag, version, target: named, commit: sha, app: app.kind, plan, lines: [`the files of ${tag} published as v${version} (Velopack does not go down a version), tag at ${short(sha)}`, 'local data is not undone', `waits for the approval of the environment ${ENVIRONMENT}`] });
+  }
+
+  function publish() {
+    const out = { ok: true, mode: 'stable-publish' }, warnings = [], steps = [];
+    let createdTag = false, createdRelease = false, slug = null, vTag = null;
+    const finish = payload => {
+      const p = { ...out, steps, ...payload, ...(warnings.length ? { warnings } : {}) };
+      const body = p.ok ? [`## Stable ${p.tag}`, '', ...steps.map(s => `- ${s}`), ...(p.summary || []).map(s => `- ${s}`)] : ['## Stable stopped', '', ...(p.stop || []).map(s => `- ${s}`), ...(p.note ? ['', p.note] : [])];
+      c.appendRunner('GITHUB_STEP_SUMMARY', `${[...body, ...warnings.map(w => `- Warning: ${w}`)].join('\n')}\n`);
+      return c.printReport(p);
+    };
+    // BR15: nothing this run made stays after a failure: its release (with the tag when the run made it), or the tag alone.
+    const undo = () => {
+      const left = [];
+      if (createdRelease) { const d = gh(['release', 'delete', vTag, '--repo', slug, '--yes', ...(createdTag ? ['--cleanup-tag'] : [])]); if (d.code !== 0) left.push(`gh release delete ${vTag} --repo ${slug} --yes${createdTag ? ' --cleanup-tag' : ''}`); else if (createdTag) createdTag = false; }
+      if (createdTag) { const d = git('push', 'origin', '--delete', `refs/tags/${vTag}`); if (d.code !== 0) left.push(`git push origin --delete refs/tags/${vTag}`); }
+      if (vTag && commitOf(vTag) && !left.length) git('tag', '-d', vTag);
+      return left;
+    };
+    const stopped = (why, extra = {}) => {
+      const left = undo();
+      return finish({ ok: false, stop: [why], ...(left.length ? { cleanup: left, note: `this run's release or tag could not be deleted: run ${left.join(' and ')}` } : { note: `nothing this run made stays; the stable channel keeps what it had. Rerun: ${RERUN}` }), ...extra });
+    };
+    const tag = process.env.AGILE_STABLE_TAG || '';
+    if (!TAG.test(tag)) return stopped(`the tag ${clip(tag)} is not beta/<x.y.z> or v<x.y.z>: nothing was read`);
+    let plan = null; try { plan = JSON.parse(process.env.AGILE_STABLE_PLAN || ''); } catch { /* reported below */ }
+    if (!plan || plan.tag !== tag || !/^\d+\.\d+\.\d+$/.test(plan.version || '') || !/^[0-9a-f]{40}$/.test(plan.commit || '')) return stopped(`no plan for ${tag} from the job resolve: nothing was published`);
+    slug = plan.slug;
+    const version = plan.version;
+
+    // BR4, BR12, BR13: the approval may come after another run published; the stable tags are read again before anything is changed.
+    git('fetch', 'origin', '--tags', '--force', '--quiet');
+    const now = stableTags().filter(t => t !== version), top = now[now.length - 1] || null;
+    const moved = why => finish({ ok: false, tag, stop: [`${why}: a stable release was published while this run waited for the approval; nothing was changed. Run stable.yml again for the tag that is wanted now`] });
+    if (plan.kind === 'promote' && top && cmp(version, top) <= 0) return moved(`${version} is not higher than the newest stable tag v${top} any more`);
+    if (plan.kind === 'rollback' && plan.updater && `v${top}` !== plan.previous) return moved(`the newest stable tag is v${top}, not ${plan.previous} as resolve read`);
+    if (plan.kind === 'rollback' && !plan.updater && JSON.stringify(now.filter(t => cmp(t, plan.target) > 0).map(t => `v${t}`)) !== JSON.stringify(plan.newer || [])) return moved(`the stable releases newer than v${plan.target} are not ${(plan.newer || []).join(', ')} any more`);
+
+    if (plan.kind === 'rollback' && !plan.updater) {
+      // BR13, BR15: the newer stables become pre-releases first and Latest moves back last; a failure puts back what this run changed.
+      const done = [];
+      const back = () => done.map(t => gh(['release', 'edit', t, '--repo', slug, '--prerelease=false'])).filter(x => x.code !== 0).length;
+      for (const t of plan.newer || []) {
+        const r = gh(['release', 'edit', t, '--repo', slug, '--prerelease']);
+        if (r.code !== 0) { const left = back(); return finish({ ok: false, tag, stop: [`gh release edit ${t} --prerelease failed: ${lines(r)[0] || 'no answer'}; ${left ? `${left} release(s) could not be put back: mark them stable again by hand` : 'nothing was changed'}`] }); }
+        done.push(t);
+        steps.push(`${t} is a pre-release`);
+      }
+      const r = gh(['release', 'edit', plan.tag, '--repo', slug, '--latest']);
+      if (r.code !== 0) { const left = back(); return finish({ ok: false, tag, stop: [`gh release edit ${plan.tag} --latest failed: ${lines(r)[0] || 'no answer'}; ${left ? `${left} release(s) could not be put back: mark them stable again by hand` : 'nothing was changed'}`] }); }
+      steps.push(`${plan.tag} is Latest again`);
+      return finish({ tag, version, summary: ['nothing was built or tagged; an install that already took a newer version keeps it (no updater)'] });
+    }
+
+    vTag = `v${version}`;
+    const dir = path.join(project, 'artifacts', 'stable', version);
+    fs.rmSync(dir, { recursive: true, force: true });
+    const down = path.join(dir, 'download');
+    fs.mkdirSync(down, { recursive: true });
+    // BR7: the files resolve read, byte for byte, or nothing (E7: a beta deleted while the approval waited stops here).
+    const got = gh(['release', 'download', plan.source, '--repo', slug, '--dir', down]);
+    if (got.code !== 0) return stopped(`gh release download ${plan.source} failed: ${lines(got).slice(-1)[0] || 'no answer'}; nothing was packed`);
+    for (const a of plan.assets || []) {
+      const f = path.join(down, a.name);
+      if (!fs.existsSync(f)) return stopped(`${a.name} of ${plan.source} is gone since resolve read it: nothing was packed`);
+      const now = sha256(f);
+      if (now !== a.sha256) return stopped(`the sha256 of ${a.name} is ${now}, and resolve read ${a.sha256}: the file changed after resolve; nothing was packed`);
+    }
+    if (!(plan.assets || []).length) return stopped('the plan names no file: nothing was packed');
+    steps.push(`${plan.assets.length} files of ${plan.source} downloaded, each sha256 as resolve read it`);
+
+    // BR9: with a Code signing mode, every win-* zip of the beta is read and each .exe and .dll in it must be validly signed, before anything is tagged.
+    if (plan.app === 'zips') {
+      const p = c.plan({ git: false });
+      if (!p.ok) return stopped(`the plan of this checkout stops: ${(p.stop || []).join('; ')}`);
+      // Only the signatures are read here (nothing is signed), so the declared mode is enough: no signing variable and no vpk.
+      const heads = p.projects.filter(e => e.kind && !e.velopack && e.runtimes.some(r => /^win-/.test(r.rid || '')));
+      if (heads.length && c.signingMode()) {
+        for (const a of plan.assets.filter(x => /\.zip$/i.test(x.name) && /win-/i.test(x.name))) {
+          const into = path.join(dir, 'verify', a.name.replace(/\.zip$/i, ''));
+          fs.mkdirSync(into, { recursive: true });
+          const x = c.unzip(path.join(down, a.name), into);
+          if (x.code !== 0) return stopped(`${a.name} could not be read to check its signatures: ${lines(x)[0] || 'no answer'}`);
+          const head = heads.find(h => findFile(into, `${h.name}.exe`));
+          if (!head) return stopped(`${a.name} holds the .exe of no desktop head of this checkout: its signatures cannot be checked`);
+          const checked = c.verifyFolder(path.dirname(findFile(into, `${head.name}.exe`)), `${head.name}.exe`);
+          if (checked.stop) return stopped(`${a.name}: ${checked.stop}; a stable release is never published unsigned`);
+        }
+        steps.push('the signatures of the win-* zips checked');
+      }
+    }
+
+    let head = null, packed = [];
+    if (plan.app === 'velopack') {
+      // BR7: lib/app of the full package, without the three files vpk adds, Updates:Prerelease false, packed as <version> on the stable channel.
+      const p = c.plan({ git: false });
+      if (!p.ok) return stopped(`the plan of this checkout stops: ${(p.stop || []).join('; ')}`);
+      head = p.projects.find(x => x.velopack && c.windowsOf(x.velopack).length);
+      if (!head) return stopped('no desktop head is packed by Velopack in this checkout');
+      const signStop = [], signed = {};
+      c.applySigning([head], 'pipeline', signStop, warnings, signed);   // BR9: signed like a stable release; vpk skips a file already signed
+      if (signStop.length) return stopped(signStop.join('; '));
+      c.setRoot(dir);
+      for (const rid of c.windowsOf(head.velopack)) {
+        const rt = head.runtimes.find(r => r.rid === rid), from = plan.kind === 'promote' ? c.channelOf(head.velopack, rid, true) : c.channelOf(head.velopack, rid, false);
+        const fromVersion = plan.kind === 'promote' ? `${plan.version}-beta` : plan.target;
+        const fullName = `${head.velopack.packId}-${fromVersion}${from ? `-${from}` : ''}-full.nupkg`;
+        if (!plan.assets.some(a => a.name === fullName)) return stopped(`${plan.source} holds no ${fullName}: nothing was packed`);
+        const scratch = path.join(dir, 'extract', rid), app = path.join(dir, head.name, rid);
+        const x = c.extractApp(path.join(down, fullName), scratch);
+        if (x.code !== 0 || !fs.existsSync(path.join(scratch, 'lib', 'app'))) return stopped(`the files of ${fullName} could not be read: ${lines(x)[0] || 'no lib/app in the package'}`);
+        fs.mkdirSync(path.dirname(app), { recursive: true });
+        fs.renameSync(path.join(scratch, 'lib', 'app'), app);
+        for (const n of fs.readdirSync(app)) if (VPK_ADDED(n)) fs.rmSync(path.join(app, n), { force: true });
+        const w = c.writeUpdates(app, { Prerelease: false }, 'Updates:Prerelease could not be set');
+        if (w) return stopped(`${head.name} (${rid}): ${w}`);
+        const channel = c.channelOf(head.velopack, rid, false);
+        const v = c.packVelopack(head, rt, app, { version, channel });
+        if (v.stop) return stopped(v.stop, v.tail ? { tail: v.tail } : {});
+        packed.push({ rid, channel, v });
+      }
+      steps.push(`packed ${version} from the files of ${plan.source} (no build): ${packed.map(x => `${x.rid}${x.channel ? ` (${x.channel})` : ''}`).join(', ')}`);
+    }
+
+    // BR11, BR12: an annotated tag at the commit of the plan, with the notes; a tag the owner pushed for BR6 is used as it is.
+    const notes = notesText(plan, version);
+    const notesFile = path.join(dir, `${vTag}.md`);
+    fs.writeFileSync(notesFile, notes);
+    if (!plan.tagExists) {
+      let r = git('tag', '-a', vTag, plan.commit, '-F', notesFile, '--cleanup=verbatim');
+      if (r.code !== 0) return stopped(`git tag ${vTag} failed: ${lines(r)[0]}`);
+      r = git('push', 'origin', `refs/tags/${vTag}`);
+      if (r.code !== 0) { git('tag', '-d', vTag); return stopped(`git push of the tag ${vTag} failed: ${lines(r)[0]}`); }
+      createdTag = true;
+      steps.push(`tagged ${vTag} at ${short(plan.commit)} (annotated, with the notes)`);
+    } else if (commitOf(vTag) !== plan.commit) return stopped(`the tag ${vTag} is not at ${short(plan.commit)} any more`);
+    const files = plan.app === 'velopack' ? [] : plan.assets.map(a => path.join(down, a.name));
+    const made = gh(['release', 'create', vTag, '--repo', slug, '--title', vTag, '--notes-file', notesFile, '--latest', '--verify-tag', ...files]);
+    if (made.code !== 0) {
+      createdRelease = !/already exists/i.test(made.out) && !!ghRead(`repos/${slug}/releases/tags/${vTag}`).json;
+      return stopped(`gh release create ${vTag} failed: ${lines(made).slice(-1)[0] || 'no answer'}`);
+    }
+    createdRelease = true;
+    steps.push(`GitHub Release ${vTag} created, Latest${files.length ? `, with ${plan.assets.map(a => a.name).join(', ')}` : ''}`);
+    // BR15: the update feed last, so an install never sees a release that is not whole.
+    for (const x of packed) {
+      const token = gh(['auth', 'token']).stdout;
+      if (!token) return stopped(`gh holds no token: the feed of ${x.rid} was not attached`);
+      const fed = c.uploadFeed({ api: argv => gh(argv), slug, tag: vTag, feed: c.feedName(x.channel), upload: () => dotnet(['vpk', 'upload', 'github', '--repoUrl', head.velopack.source, '--token', token, '--merge', '--tag', vTag, ...c.channelArgs(x.channel), '-o', path.join(project, x.v.dir)]) });
+      if (fed.upload) return stopped(`vpk upload of ${version} (${x.rid}) failed: ${lines(fed.upload).map(l => l.split(token).join('***')).slice(-2).join(' | ')}`);
+      if (!fed.ok) { for (const id of fed.drafts || []) gh(['api', '-X', 'DELETE', `repos/${slug}/releases/${id}`]); return stopped(fed.stop); }
+      steps.push(`feed of ${x.rid} attached to ${vTag}${fed.repaired ? ' (vpk had made a draft: deleted, uploaded again)' : ''}`);
+    }
+    createdRelease = false; createdTag = false;   // published: from here a failure leaves the release, which installs may already read
+
+    // BR11: the notes file to the main branch; BR11, BR14: the stable branch moves on a promotion only.
+    const later = [];
+    const main = c.mainBranch(), rel = `docs/releases/${vTag}.md`;
+    if (git('branch', '--show-current').stdout !== main) later.push(`the checkout is not on ${main}: ${rel} was not committed`);
+    else {
+      fs.mkdirSync(path.join(project, 'docs', 'releases'), { recursive: true });
+      fs.writeFileSync(path.join(project, rel), notes);
+      if (!git('config', 'user.email').stdout) { git('config', 'user.name', BOT); git('config', 'user.email', '41898282+github-actions[bot]@users.noreply.github.com'); }
+      const r = [git('add', rel), git('commit', '-m', `docs(release): ${vTag}`, '--', rel), git('push', 'origin', main)].find(x => x.code !== 0);
+      if (r) later.push(`the notes ${rel} were not pushed to ${main}: ${lines(r)[0]}`); else steps.push(`committed ${rel} to ${main}`);
+    }
+    const stable = (c.mainBranchInfo() || {}).stable;
+    if (plan.kind === 'promote' && stable) { const a = c.advanceStable(stable, vTag); if (a.stop) later.push(a.stop); else steps.push(a.step); }
+    if (plan.kind === 'rollback' && stable) steps.push(`${stable} stays where it was (a rollback)`);
+    const summary = plan.kind === 'rollback'
+      ? [`rollback to ${plan.target}: every install takes ${version}, which runs the files of ${plan.target}`, 'local data is not undone: a database or settings the newer version changed stay as they are', `the next <Version> must be higher than ${version} (set it with /agile:ship before the next beta)`]
+      : [`${vTag} is the stable release; installs take it by their update check`];
+    if (later.length) return finish({ ok: false, tag, version, stop: later, summary, note: `the release ${vTag} stands: only the steps above are left` });
+    return finish({ tag, version, release: vTag, summary });
+  }
+
+  // BR11: the merges up to the beta's commit; BR12: a rollback says what it is.
+  function notesText(plan, version) {
+    if (plan.kind === 'rollback') return [`# v${version}`, '', `Rollback to ${plan.target}: the files of v${plan.target}, published again as ${version} so that every install takes them.`, '', 'Local data is not undone.', ''].join('\n');
+    const range = plan.previous && commitOf(plan.previous) ? `${plan.previous}..${plan.commit}` : plan.commit;
+    const merges = git('log', '--merges', '--first-parent', '--format=%s', range).stdout.split('\n').filter(Boolean);
+    return c.notesOf(version, plan.previous, merges, { glossary: fs.existsSync(path.join(project, 'docs', 'glossary.md')) }).text;
+  }
+
+  // BR2: the owner's machine starts stable.yml for the newest beta (or the tag named) and reports; the run itself waits for the approval.
+  function start(argv) {
+    const out = { ok: true, mode: 'stable' };
+    const done = payload => c.printReport({ ...out, ...payload });
+    if (!exists()) return done({ ok: false, stop: [`${STABLE_WORKFLOW} does not exist in this project: \`node sync.js pipeline stable write\` writes it`] });
+    const named = argv.find(a => !a.startsWith('--')) || null;
+    if (named && !TAG.test(named)) return done({ ok: false, stop: [`the tag ${clip(named)} is not beta/<x.y.z> or v<x.y.z>: nothing was started`] });
+    const main = c.mainBranch(), warnings = [];
+    if (git('fetch', 'origin', '--tags', '--force', '--quiet').code !== 0) warnings.push('git fetch origin failed: the merges left out are counted from what this checkout has');
+    let tag = named;
+    if (!tag) {
+      const listed = gh(['release', 'list', '--limit', '100', '--json', 'tagName,isPrerelease,createdAt']);
+      let all = null; try { all = JSON.parse(listed.stdout); } catch { /* reported below */ }
+      if (!Array.isArray(all)) return done({ ok: false, stop: [`the releases could not be listed: ${lines(listed)[0] || 'no answer'}`] });
+      const betas = all.filter(r => r.isPrerelease && /^beta\/\d+\.\d+\.\d+$/.test(r.tagName || '')).sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+      if (!betas.length) return done({ ok: false, stop: ['no pre-release beta/<x.y.z>: prerelease.yml publishes one on every merge to the main branch'] });
+      tag = betas[0].tagName;
+    }
+    const dispatched = gh(['workflow', 'run', 'stable.yml', '--ref', main, '-f', `tag=${tag}`]);
+    if (dispatched.code !== 0) return done({ ok: false, stop: [`gh workflow run stable.yml failed: ${lines(dispatched)[0] || 'no answer'}; stable.yml must be on the default branch of origin`] });
+    const url = (/(\S*\/actions\/runs\/\d+)/.exec(dispatched.stdout) || [])[1] || null;
+    const sha = commitOf(tag);
+    const leftOut = /^beta\//.test(tag) && sha ? git('log', '--merges', '--first-parent', '--format=%s', `${sha}..origin/${main}`).stdout.split('\n').filter(Boolean) : [];
+    return done({ tag, run: url, state: 'waiting for approval', line: `stable.yml started for ${tag}: waiting for approval of the environment ${ENVIRONMENT} in the browser${url ? ` (${url})` : ''}`, leftOut, ...(warnings.length ? { warnings } : {}) });
+  }
+
+  return { refusal, resolve, publish, start };
+}
+
+module.exports = { create, STABLE_WORKFLOW, TAG };
 },
 };
 const cache = {};
