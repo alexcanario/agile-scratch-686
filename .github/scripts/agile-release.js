@@ -6403,6 +6403,8 @@ function create(c) {
     const notes = notesText(plan, version);
     const notesFile = path.join(dir, `${vTag}.md`);
     fs.writeFileSync(notesFile, notes);
+    // A runner has no git identity: the annotated tag and the notes commit are github-actions[bot]'s (the live run of AC18, 2026-12-04).
+    if (!git('config', 'user.email').stdout) { git('config', 'user.name', BOT); git('config', 'user.email', '41898282+github-actions[bot]@users.noreply.github.com'); }
     if (!plan.tagExists) {
       let r = git('tag', '-a', vTag, plan.commit, '-F', notesFile, '--cleanup=verbatim');
       if (r.code !== 0) return stopped(`git tag ${vTag} failed: ${lines(r)[0]}`);
